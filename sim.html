@@ -18,8 +18,8 @@
     * { box-sizing:border-box }
     body { margin:0; overflow:hidden; user-select:none; overscroll-behavior:none; display:flex; flex-direction:column;
       height:100dvh; padding:var(--edge); gap:var(--edge); font-variant-numeric:tabular-nums }
-    main { flex:1; min-height:0; display:grid; grid-template-columns:1.15fr 1fr; grid-template-rows:repeat(2,minmax(0,1fr)); gap:var(--edge) }
-    #simTile { grid-row:1 / -1 }
+    main { flex:1; min-height:0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); grid-template-rows:1fr; gap:var(--edge) }
+    body:not(.camera-only) #wristTile { display:none }
     .camera-only main { grid-template-columns:2fr 1fr; grid-template-rows:1fr }
     .camera-only #simTile,.camera-only .view-control { display:none }
     section { position:relative; min-height:0; overflow:hidden; border:1px solid var(--rex-border);
@@ -63,8 +63,7 @@
     }
     @media (max-width:760px) {
       :root { --edge:7px }
-      main { grid-template-columns:1fr; grid-template-rows:repeat(3,minmax(0,1fr)) }
-      #simTile { grid-row:auto }
+      main { grid-template-columns:1fr; grid-template-rows:repeat(2,minmax(0,1fr)) }
       body.camera-only main { grid-template-columns:1fr; grid-template-rows:repeat(2,minmax(0,1fr)) }
       footer { gap:3px 8px; font-size:10px }
       label { font-size:11px }

@@ -81,7 +81,7 @@ function renderStatus() {
     show('fault', 'Stopped · Press P to reset and reconnect');
     return;
   }
-  const modeTag = cameraOnly ? 'Dual-cam view' : '3D + Dual-cam';
+  const modeTag = cameraOnly ? 'Dual-cam view' : '3D + Laptop view';
   const clawPct = Math.round(aperture() * 100);
   const labels = {
     live: `${modeTag} · ${(state.write_ms ?? 0).toFixed(1)} ms · ${state.voltage?.toFixed(1)} V · Claw ${clawPct}%`,
