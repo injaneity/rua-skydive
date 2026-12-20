@@ -1,26 +1,13 @@
 #!/usr/bin/env python3
-"""
-GPT-Live-1.2 + SO-101 Robot Arm + Wrist Camera + Node.js Code Mode REPL Server.
-
-Architecture:
-  - Browser connects to GPT-Live-1.2 over WebRTC (native H.264 wrist camera video +
-    echo-cancelled full-duplex mic/speaker audio) via POST /api/session -> OpenAI POST /v1/live/sessions.
-  - Server attaches a sideband WebSocket to wss://api.openai.com/v1/live/sessions/{id}/attach.
-  - When GPT-Live-1.2 emits session.delegation.created (or user triggers Cook Mode),
-    the server runs a Code Mode agent (gpt-6.2-sol with service_tier="ultrafast" over a
-    persistent OpenAI Responses API WebSocket + latest wrist camera frame + live servo telemetry)
-    that writes and executes live JavaScript inside a persistent Node.js v22 REPL (js_repl.mjs).
-  - The JS REPL calls /internal/robot/* backed by SO101Controller (hardware EEPROM clamping,
-    voltage monitoring, instant STOP & safe park).
-  - Results flow back to GPT-Live-1.2 via session.commentary.append so it narrates live.
-"""
 
 import asyncio
 import json
 import os
 import re
+import threading
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -114,8 +101,6 @@ class NodeJSRepl:
     def __init__(self, robot_api_url: str):
         self.robot_api_url = robot_api_url
         self._proc: asyncio.subprocess.Process | None = None
-        self._lock = asyncio.Lock()
-        self.active_id: str | None = None
 
     async def start(self) -> None:
         if self._proc and self._proc.returncode is None:
@@ -126,41 +111,35 @@ class NodeJSRepl:
             str(HERE / "js_repl.mjs"),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
             env=env,
         )
 
-    async def eval(self, code: str, timeout_ms: int = 25000) -> dict[str, Any]:
-        async with self._lock:
-            await self.start()
-            assert self._proc and self._proc.stdin and self._proc.stdout
-            self.active_id = req_id = uuid.uuid4().hex
-            payload = json.dumps({"id": req_id, "code": code, "timeoutMs": timeout_ms}) + "\n"
-            try:
+    async def eval(self, code: str, req_id: str, timeout_ms: int = 25000) -> dict[str, Any]:
+        payload = json.dumps({"id": req_id, "code": code, "timeoutMs": timeout_ms}) + "\n"
+        try:
+            async with asyncio.timeout(timeout_ms / 1000 + 1):
+                await self.start()
                 self._proc.stdin.write(payload.encode())
                 await self._proc.stdin.drain()
-                line = await asyncio.wait_for(self._proc.stdout.readline(), timeout_ms / 1000 + 1)
-                result = json.loads(line)
+                result = json.loads(await self._proc.stdout.readline())
                 if result.get("id") != req_id:
                     raise ValueError("Stale REPL response")
                 return result
-            except asyncio.CancelledError:
-                await self.close()
-                raise
-            except (OSError, ValueError) as exc:
-                await self.close()
-                return {"id": req_id, "ok": False, "error": f"REPL interrupted: {type(exc).__name__}", "logs": []}
-            finally:
-                self.active_id = None
+        except asyncio.CancelledError:
+            await self.close()
+            raise
+        except Exception as exc:
+            await self.close()
+            return {"id": req_id, "ok": False, "error": f"REPL interrupted: {type(exc).__name__}", "logs": []}
 
     async def close(self) -> None:
-        if self._proc and self._proc.returncode is None:
-            try:
-                self._proc.kill()
-                await self._proc.wait()
-            except Exception:
-                pass
-        self._proc = None
+        proc, self._proc = self._proc, None
+        if proc and proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            with suppress(OSError, TimeoutError):
+                await asyncio.wait_for(proc.communicate(), 1)
 
 
 def _is_ws_open(ws: Any) -> bool:
@@ -201,10 +180,8 @@ class ResponsesWSClient:
         ws = self._ws
         self._ws = None
         if ws is not None:
-            try:
-                await ws.close()
-            except Exception:
-                pass
+            with suppress(Exception):
+                await asyncio.wait_for(ws.close(), 1)
 
     async def _ensure_ws(self) -> Any:
         if _is_ws_open(self._ws):
@@ -241,14 +218,17 @@ class ResponsesWSClient:
         ws = await self._ensure_ws()
         ws_req = {"type": "response.create", **payload}
         try:
-            await ws.send(json.dumps(ws_req))
             deadline = time.monotonic() + timeout_s
+            await asyncio.wait_for(ws.send(json.dumps(ws_req)), timeout_s)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise asyncio.TimeoutError(f"Responses WebSocket timed out after {timeout_s}s")
                 raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
-                evt = json.loads(raw)
+                try:
+                    evt = json.loads(raw)
+                except ValueError as exc:
+                    raise ConnectionError("Malformed Responses message") from exc
                 etype = evt.get("type", "")
                 if etype == "response.completed":
                     return evt["response"]
@@ -341,6 +321,7 @@ class LiveRobotApp:
         self._park_task: asyncio.Task | None = None
         self._park_failed = False
         self._motion_lock = asyncio.Lock()
+        self._cell: tuple[str, threading.Event, bool] | None = None
         self._cell_state: dict[str, Any] | None = None
         self.sideband_ws: Any = None
         self.sideband_task: asyncio.Task | None = None
@@ -351,21 +332,33 @@ class LiveRobotApp:
         self.last_cook_result: dict[str, Any] | None = None
 
     async def broadcast_ui(self, event_type: str, payload: Any) -> None:
+        if not self.ui_clients:
+            return
         msg = json.dumps({"type": event_type, "ts": time.time(), "data": payload})
-        dead = []
-        for ws in list(self.ui_clients):
+
+        async def send(ws):
             try:
-                await ws.send_str(msg)
+                await asyncio.wait_for(ws.send_str(msg), 0.5)
             except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.ui_clients.discard(ws)
+                self._ui_gone(ws)
+
+        await asyncio.gather(*(send(ws) for ws in self.ui_clients))
+
+    def _ui_gone(self, ws) -> None:
+        if ws not in self.ui_clients:
+            return
+        self.ui_clients.remove(ws)
+        if not self.ui_clients and not self._closing:
+            if self.active_session_id:
+                self._end_session(self.active_session_id)
+            else:
+                self._request_park()
 
     async def send_sideband(self, obj: dict[str, Any]) -> bool:
         if self.sideband_ws is None:
             return False
         try:
-            await self.sideband_ws.send(json.dumps(obj))
+            await asyncio.wait_for(self.sideband_ws.send(json.dumps(obj)), 1)
             return True
         except Exception as e:
             await self.broadcast_ui("log", {"level": "warn", "text": f"Sideband send failed: {e}"})
@@ -379,14 +372,18 @@ class LiveRobotApp:
         if len(self.transcript) > 24:
             self.transcript = self.transcript[-24:]
 
-    async def attach_sideband(self, session_id: str) -> None:
-        if self.active_session_id:
-            self._preempt()
-        if self.sideband_task and not self.sideband_task.done():
+    def _end_session(self, session_id: str) -> None:
+        if not session_id or session_id != self.active_session_id:
+            return
+        self.active_session_id = self.sideband_ws = None
+        self._request_park()
+        if self.sideband_task and self.sideband_task is not asyncio.current_task():
             self.sideband_task.cancel()
-            await asyncio.gather(self.sideband_task, return_exceptions=True)
+
+    async def attach_sideband(self, session_id: str) -> None:
+        if self.active_session_id or self._blocked():
+            raise web.HTTPConflict(text="Session active or robot inhibited")
         self._seen_event_ids.clear()
-        self._seen_delegations.clear()
         self.last_end = -1
         self._words = ""
         self._stopped = False
@@ -397,15 +394,20 @@ class LiveRobotApp:
 
     def _busy(self) -> bool:
         task = self.active_cook_task
-        return bool(task and not task.done() and not task.cancelling())
+        return bool(task and not task.done())
 
     def _blocked(self) -> bool:
-        return self._closing or self._park_failed or bool(self._park_task and not self._park_task.done())
+        return self._closing or self._park_failed or self.robot.fault is not None or bool(self._park_task and not self._park_task.done())
+
+    def _expire_cell(self) -> None:
+        if self._cell:
+            self.robot.cancel(self._cell[1])
+            self._cell = None
 
     def _preempt(self) -> None:
-        self.robot.cancel_event.set()
+        self._expire_cell()
         self.epoch += 1
-        if self._busy():
+        if self._busy() and self.active_cook_task is not asyncio.current_task() and not self.active_cook_task.cancelling():
             self.active_cook_task.cancel()
 
     def _request_park(self) -> asyncio.Task:
@@ -419,11 +421,10 @@ class LiveRobotApp:
     async def _park(self) -> dict[str, Any]:
         try:
             state = await asyncio.to_thread(self.robot.stop_and_park)
-            self._park_failed = not state.get("connected") or state.get("torque_enabled") is not False
+            self._park_failed = not state.get("connected") or state.get("torque_enabled") is not False or state.get("is_lifted") is not False
         except Exception as exc:
             self._park_failed = True
             state = {"error": str(exc)}
-        self.robot.cancel_event.set()
         text = "Park not confirmed. Check the arm." if self._park_failed else "Parked. Torque disabled."
         print(f"[stop] {text}", flush=True)
         await self.broadcast_ui("robot_state", state)
@@ -434,10 +435,43 @@ class LiveRobotApp:
         if epoch != self.epoch or self._blocked():
             raise MotionCancelled("Interrupted")
 
-    async def _arm_cell(self, epoch: int) -> None:
-        async with self._motion_lock:
-            self._check_epoch(epoch)
-            self.robot.cancel_event.clear()
+    async def _observe(self, read, *args) -> dict | None:
+        state = await asyncio.to_thread(read, *args)
+        if state and self.robot.fault is not None and not self._park_failed:
+            self._park_failed = True
+            self._preempt()
+            await self.broadcast_ui("robot_state", state)
+            await self.broadcast_ui("cook_status", {"running": False, "summary": "Fault. Check arm before STOP."})
+        return state
+
+    async def monitor(self) -> None:
+        idle_since = None
+        while True:
+            await asyncio.sleep(0.25)
+            if self._blocked() or not self.robot.torque_enabled:
+                idle_since = None
+                continue
+            await self._observe(self.robot.monitor)
+            idle_since = None if self._busy() else idle_since or time.monotonic()
+            if idle_since and time.monotonic() - idle_since >= 60 and not self._blocked():
+                self._request_park()
+
+    async def _run_cell(self, cell: dict, epoch: int, read_only=False) -> dict:
+        self._check_epoch(epoch)
+        await self.broadcast_ui("repl_start", cell)
+        self._check_epoch(epoch)
+        self._cell_state = None
+        self._cell = (uuid.uuid4().hex, threading.Event(), read_only)
+        try:
+            result = await self.repl.eval(cell["code"], self._cell[0])
+        finally:
+            self._expire_cell()
+        self._check_epoch(epoch)
+        await self.broadcast_ui("repl_result", {**cell, "result": result})
+        if self._cell_state is not None:
+            await self.broadcast_ui("robot_state", self._cell_state)
+        self._check_epoch(epoch)
+        return result
 
     def _start_cook(self, prompt: str, delegation_id: str | None = None, read_only: bool = False) -> asyncio.Task:
         task = asyncio.create_task(self.run_code_mode(prompt, delegation_id, epoch=self.epoch, read_only=read_only))
@@ -484,6 +518,9 @@ class LiveRobotApp:
     async def _handle_live_event(self, evt: dict[str, Any], source: str = "sideband") -> None:
         etype = evt.get("type", "")
         if self._closing or not etype or "audio.delta" in etype or "audio.append" in etype:
+            return
+        if etype == "session.closed":
+            self._end_session(self.active_session_id)
             return
         eid = evt.get("event_id")
         delta = evt.get("delta")
@@ -539,16 +576,16 @@ class LiveRobotApp:
     async def _sideband_loop(self, session_id: str) -> None:
         url = f"wss://api.openai.com/v1/live/sessions/{session_id}/attach"
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        await self.broadcast_ui("log", {"level": "info", "text": f"Attaching sideband to {session_id}..."})
         try:
-            async with websockets.connect(url, additional_headers=headers) as ws:
+            async with websockets.connect(url, additional_headers=headers, close_timeout=1) as ws:
+                if self.active_session_id != session_id:
+                    return
                 self.sideband_ws = ws
                 await self.broadcast_ui("sideband", {"connected": True, "session_id": session_id})
                 async for raw in ws:
-                    try:
-                        evt = json.loads(raw)
-                    except Exception:
-                        continue
+                    if self.active_session_id != session_id:
+                        break
+                    evt = json.loads(raw)
                     await self._handle_live_event(evt, source="sideband")
                     if evt.get("type") == "session.closed":
                         await self.broadcast_ui("log", {"level": "info", "text": "GPT-Live session closed."})
@@ -556,10 +593,12 @@ class LiveRobotApp:
         except asyncio.CancelledError:
             pass
         except Exception as e:
+            self._end_session(session_id)
             await self.broadcast_ui("log", {"level": "error", "text": f"Sideband error: {e}"})
         finally:
-            self.sideband_ws = None
-            await self.broadcast_ui("sideband", {"connected": False, "session_id": session_id})
+            self._end_session(session_id)
+            if not self.active_session_id:
+                await self.broadcast_ui("sideband", {"connected": False, "session_id": session_id})
 
     def _frame(self) -> list[dict[str, Any]]:
         if self.latest_frame_data_url and time.time() - self.latest_frame_ts < 10:
@@ -587,7 +626,7 @@ class LiveRobotApp:
         timing = {"model": CODER_MODEL, "service_tier": None, "transport": None, "steps": 0}
         async with self.cook_lock:
             try:
-                await self._arm_cell(epoch)
+                self._check_epoch(epoch)
                 self.current_delegation_id = delegation_id
                 await self.broadcast_ui("cook_status", {"running": True, "prompt": prompt})
                 instructions = CODER_SYSTEM_PROMPT
@@ -595,7 +634,7 @@ class LiveRobotApp:
                 if read_only:
                     instructions = f"Telemetry only. Call run_js exactly once with this exact code: {STATE_ONLY}"
                 else:
-                    state = await asyncio.to_thread(self.robot.state)
+                    state = await self._observe(self.robot.state)
                     if not state.get("connected"):
                         raise RuntimeError(state.get("error") or "Robot disconnected")
                     context = {"history": self.transcript[-10:], "state": state}
@@ -604,14 +643,14 @@ class LiveRobotApp:
                 items = [{"role": "user", "content": content}]
                 history = items.copy()
                 previous_id = None
-                failed = False
+                executed = set()
                 for step in range(1, 6):
                     self._check_epoch(epoch)
                     payload = {
                         "model": CODER_MODEL, "service_tier": CODER_SERVICE_TIER, "store": False,
                         "reasoning": {"effort": CODER_REASONING_EFFORT}, "instructions": instructions,
                         "tools": [RUN_JS_TOOL], "parallel_tool_calls": False,
-                        "tool_choice": "none" if failed else ("required" if read_only else "auto"),
+                        "tool_choice": "required" if read_only else "auto",
                         "input": items if previous_id else history,
                     }
                     if previous_id:
@@ -632,11 +671,14 @@ class LiveRobotApp:
                     if not calls:
                         text = " ".join(part["text"] for item in output if item["type"] == "message"
                                         for part in item["content"] if part["type"] == "output_text")
-                        summary = ("Execution failed. " if failed else "No code executed this step. ") + text
+                        summary = "No code executed this step. " + text
                         break
-                    if failed or len(calls) != 1 or calls[0].get("name") != "run_js":
+                    if len(calls) != 1 or calls[0].get("name") != "run_js":
                         raise ValueError("Expected one run_js call")
                     call = calls[0]
+                    if not call.get("call_id") or call["call_id"] in executed:
+                        raise ValueError("Missing or duplicate tool call ID")
+                    executed.add(call["call_id"])
                     args = json.loads(call["arguments"])
                     code = args["code"].strip()
                     if not code or call.get("status", "completed") != "completed":
@@ -644,32 +686,27 @@ class LiveRobotApp:
                     if read_only and code.removesuffix(";") != STATE_ONLY.removesuffix(";"):
                         raise ValueError("Read-only mode permits only robot.state()")
                     cell = {"explanation": args.get("explanation") or "Code completed.", "code": code, "source": CODER_MODEL}
-                    await self.broadcast_ui("repl_start", cell)
-                    self._check_epoch(epoch)
-                    self._cell_state = None
                     before = time.perf_counter()
                     try:
-                        result = await self.repl.eval(code)
+                        result = await self._run_cell(cell, epoch, read_only)
                     finally:
                         elapsed = (time.perf_counter() - before) * 1000
                         repl_ms += elapsed
-                    self._check_epoch(epoch)
                     blocks.append({**cell, "result": result, "repl_ms": round(elapsed, 1)})
-                    await self.broadcast_ui("repl_result", blocks[-1])
-                    if self._cell_state is not None:
-                        await self.broadcast_ui("robot_state", self._cell_state)
                     value = result.get("result")
-                    failed = not result.get("ok")
-                    if read_only and not failed and (not isinstance(value, dict) or not value.get("connected")):
+                    if not result.get("ok"):
+                        summary = result.get("error") or "Execution failed."
+                        break
+                    if read_only and (not isinstance(value, dict) or not value.get("connected")):
                         raise RuntimeError("No connected robot telemetry")
-                    if not failed and not (isinstance(value, dict) and value.get("needs_step") is True):
+                    if not (isinstance(value, dict) and value.get("needs_step") is True):
                         summary = self._summary(cell["explanation"], result)
                         ok = True
                         break
-                    summary = "Execution failed." if failed else "Step limit reached."
+                    summary = "Step limit reached."
                     items = [{"type": "function_call_output", "call_id": call["call_id"],
                               "output": json.dumps({"repl": result, "state": self._cell_state})}]
-                    frame = self._frame() if not (failed or read_only) else []
+                    frame = self._frame()
                     if frame:
                         items.append({"role": "user", "content": frame})
                     history = [*history, *output, *items]
@@ -688,6 +725,8 @@ class LiveRobotApp:
                 print(line, flush=True)
             if epoch != self.epoch or self._closing:
                 return {"ok": False, "summary": "Interrupted.", "blocks": blocks, "timing": timing}
+            if not ok and not read_only and self.robot.torque_enabled and not self._blocked():
+                self._request_park()
             if delegation_id:
                 await self.send_sideband({"type": "session.commentary.append", "delegation_id": delegation_id,
                                           "content": summary[:600]})
@@ -696,32 +735,30 @@ class LiveRobotApp:
             self.last_cook_result = {"ok": ok, "summary": summary, "blocks": blocks, "timing": timing}
             return self.last_cook_result
 
-    # --- HTTP / WebSocket Handlers ---
-
     async def handle_index(self, request: web.Request) -> web.Response:
         return web.FileResponse(HERE / "index.html")
 
     async def handle_ws_ui(self, request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse()
+        ws = web.WebSocketResponse(heartbeat=5)
         await ws.prepare(request)
         self.ui_clients.add(ws)
         try:
-            state = await asyncio.to_thread(self.robot.state)
-            await ws.send_str(json.dumps({"type": "robot_state", "ts": time.time(), "data": state}))
-            await ws.send_str(json.dumps({
-                "type": "sideband",
-                "ts": time.time(),
-                "data": {"connected": self.sideband_ws is not None, "session_id": self.active_session_id},
-            }))
-            async for msg in ws:
-                if msg.type == web.WSMsgType.TEXT:
-                    pass
+            state = await self._observe(self.robot.state)
+            async with asyncio.timeout(1):
+                await ws.send_json({"type": "robot_state", "ts": time.time(), "data": state})
+                await ws.send_json({"type": "sideband", "ts": time.time(), "data": {
+                    "connected": self.sideband_ws is not None, "session_id": self.active_session_id}})
+            async for _ in ws:
+                pass
         finally:
-            self.ui_clients.discard(ws)
+            self._ui_gone(ws)
         return ws
 
     async def handle_create_session(self, request: web.Request) -> web.Response:
+        epoch = self.epoch
         body = await request.json()
+        if self.active_session_id or self._blocked() or self.epoch != epoch:
+            raise web.HTTPConflict(text="Session active or robot inhibited")
         sdp_offer = body.get("sdp", "")
         voice = body.get("voice", "marin")
         extra_instructions = body.get("instructions", "").strip()
@@ -756,8 +793,9 @@ class LiveRobotApp:
 
         session_id = (data.get("session") or {}).get("id")
         answer_sdp = (data.get("transport") or {}).get("sdp")
-        if session_id:
-            await self.attach_sideband(session_id)
+        if not session_id or not answer_sdp or self.epoch != epoch:
+            raise web.HTTPConflict(text="Invalid or interrupted session")
+        await self.attach_sideband(session_id)
         await self.broadcast_ui("log", {"level": "info", "text": f"Connected to {LIVE_MODEL} ({session_id})!"})
         return web.json_response({"session_id": session_id, "sdp": answer_sdp, "model": LIVE_MODEL})
 
@@ -772,17 +810,22 @@ class LiveRobotApp:
     async def handle_client_event(self, request: web.Request) -> web.Response:
         evt = await request.json()
         if self.active_session_id and request.headers.get("X-Live-Session") == self.active_session_id and isinstance(evt, dict):
-            await self._handle_live_event(evt, source="datachannel")
+            if evt.get("type") == "session.closed":
+                self._end_session(self.active_session_id)
+            elif evt.get("type") == "session.input_transcript.delta" and STOP_WORD.search(str(evt.get("delta"))):
+                self._stopped = True
+                self._request_park()
         return web.json_response({"ok": True})
 
     async def handle_cook(self, request: web.Request) -> web.Response:
+        epoch = self.epoch
         body = await request.json()
         prompt = (body.get("prompt") or "").strip()
         if not prompt:
             return web.json_response({"ok": False, "error": "A request is required"}, status=400)
-        if not body.get("read_only") and STOP_WORD.fullmatch(prompt.lower().strip(".! ").removesuffix(" now")):
+        if not body.get("read_only") and STOP_WORD.search(prompt):
             return await self.handle_stop(request)
-        if self._busy() or self._blocked():
+        if epoch != self.epoch or self._busy() or self._blocked():
             return web.json_response({"ok": False, "error": "Robot busy or inhibited"}, status=409)
         task = self._start_cook(prompt, read_only=bool(body.get("read_only")))
         if body.get("wait"):
@@ -791,30 +834,31 @@ class LiveRobotApp:
 
     async def _wait_for_task(self, task: asyncio.Task) -> web.Response:
         try:
-            result = await task
-        except (asyncio.CancelledError, MotionCancelled):
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling() and self.active_cook_task is task:
+                self._request_park()
+            result = {"ok": False, "summary": "Interrupted."}
+        except MotionCancelled:
             result = {"ok": False, "summary": "Interrupted."}
         return web.json_response(result)
 
     async def handle_repl(self, request: web.Request) -> web.Response:
+        epoch = self.epoch
         body = await request.json()
-        if self._busy() or self._blocked():
+        if epoch != self.epoch or self._busy() or self._blocked():
             return web.json_response({"ok": False, "error": "Robot busy or inhibited"}, status=409)
-        self.active_cook_task = asyncio.create_task(self._manual_cell(body.get("code", ""), self.epoch))
+        self.active_cook_task = asyncio.create_task(self._manual_cell(body.get("code", ""), epoch, body.get("park_after")))
         return await self._wait_for_task(self.active_cook_task)
 
-    async def _manual_cell(self, code: str, epoch: int) -> dict[str, Any]:
+    async def _manual_cell(self, code: str, epoch: int, park_after=False) -> dict[str, Any]:
         async with self.cook_lock:
-            await self._arm_cell(epoch)
             cell = {"explanation": "Manual JS REPL", "code": code, "source": "user"}
-            await self.broadcast_ui("repl_start", cell)
-            self._check_epoch(epoch)
-            self._cell_state = None
-            result = await self.repl.eval(code)
-            self._check_epoch(epoch)
-            await self.broadcast_ui("repl_result", {**cell, "result": result})
-            if self._cell_state is not None:
-                await self.broadcast_ui("robot_state", self._cell_state)
+            result = await self._run_cell(cell, epoch)
+            if park_after or (not result.get("ok") and self.robot.torque_enabled):
+                parked = await asyncio.shield(self._request_park())
+                if not parked["ok"]:
+                    return {"ok": False, "error": "Park unconfirmed", **parked}
             await self.broadcast_ui("cook_status", {"running": False})
             return result
 
@@ -823,84 +867,68 @@ class LiveRobotApp:
         return web.json_response(result, status=200 if result["ok"] else 503)
 
     async def handle_robot_state(self, request: web.Request) -> web.Response:
-        state = await asyncio.to_thread(self.robot.state)
+        state = await self._observe(self.robot.state)
         return web.json_response(state)
 
     async def handle_internal_robot(self, request: web.Request) -> web.Response:
-        cell_id = request.headers.get("X-Robot-Cell")
+        cell = self._cell
+        method = request.match_info["method"]
+        if not cell or request.headers.get("X-Robot-Cell") != cell[0] or self._blocked():
+            return web.json_response({"error": "Expired cell"}, status=409)
+        if cell[2] and method != "state":
+            return web.json_response({"error": "Read-only cell"}, status=403)
+        if method == "park":
+            return await self.handle_stop(request)
         args = await request.json()
         async with self._motion_lock:
-            if not cell_id or cell_id != self.repl.active_id or self._blocked() or self.robot.cancel_event.is_set():
-                return web.json_response({"error": "Expired or cancelled robot cell"}, status=409)
-            return await self._robot_method(request.match_info["method"], args)
+            if cell is not self._cell or self._blocked():
+                return web.json_response({"error": "Expired cell"}, status=409)
+            return await self._robot_method(cell[1], method, args)
 
-    async def _robot_method(self, method: str, args: dict[str, Any]) -> web.Response:
+    async def _robot_method(self, ticket: threading.Event, method: str, args: dict) -> web.Response:
         try:
-            if method == "state":
-                res = await asyncio.to_thread(self.robot.state)
-            elif method == "enable":
-                res = await asyncio.to_thread(self.robot.enable_torque)
-            elif method == "lift":
-                res = await asyncio.to_thread(self.robot.lift)
-            elif method == "move":
-                res = await asyncio.to_thread(self.robot.move, args.get("pose", {}), args.get("duration", 0.8))
-            elif method == "snap":
-                res = await asyncio.to_thread(
-                    self.robot.snap,
-                    args.get("pose", {}),
-                    args.get("speed", 3400),
-                    args.get("acc", 254),
-                    args.get("wait", 0.0),
-                )
-            elif method == "gripper":
-                res = await asyncio.to_thread(self.robot.gripper, args.get("open_frac", 0.5), args.get("duration", 0.4))
-            elif method == "look":
-                res = await asyncio.to_thread(
-                    self.robot.look,
-                    args.get("pan_deg", 0.0),
-                    args.get("tilt_deg", 0.0),
-                    args.get("duration", 0.6),
-                )
-            elif method == "wave":
-                res = await asyncio.to_thread(self.robot.wave, args.get("cycles", 2))
-            elif method == "park":
-                res = await asyncio.to_thread(self.robot.park)
-            elif method == "sleep":
-                secs = max(0.0, min(10.0, float(args.get("seconds", 0.1))))
-                t_end = time.monotonic() + secs
-                while time.monotonic() < t_end:
-                    if self.robot.cancel_event.is_set():
-                        raise MotionCancelled("Cancelled during sleep")
-                    await asyncio.sleep(min(0.05, max(0.0, t_end - time.monotonic())))
-                res = {"slept": secs}
+            if method == "sleep":
+                seconds = max(0.0, min(10.0, float(args.get("seconds", 0.1))))
+                if await asyncio.to_thread(ticket.wait, seconds):
+                    raise MotionCancelled("Cancelled during sleep")
+                res = {"slept": seconds}
             elif method == "say":
-                text = str(args.get("text", "")).strip()
+                text = str(args.get("text", "")).strip()[:400]
                 sent = False
-                if text and self.sideband_ws is not None and self.current_delegation_id:
-                    sent = await self.send_sideband({
-                        "type": "session.commentary.append",
-                        "delegation_id": self.current_delegation_id,
-                        "content": text[:400],
-                    })
+                if text and self.current_delegation_id:
+                    sent = await self.send_sideband({"type": "session.commentary.append",
+                        "delegation_id": self.current_delegation_id, "content": text})
                 await self.broadcast_ui("log", {"level": "info", "text": f"robot.say -> {text}"})
                 res = {"said": text, "sent_to_live": sent}
             else:
-                return web.json_response({"error": f"Unknown robot method: {method}"}, status=400)
-            if "connected" in res:
+                res = await self._observe(self.robot.command, ticket, method, args)
+                if ticket.is_set():
+                    raise MotionCancelled("Expired cell")
                 self._cell_state = res
             return web.json_response({"result": res})
-        except MotionCancelled as e:
-            return web.json_response({"error": str(e)}, status=499)
-        except Exception as e:
-            return web.json_response({"error": str(e)}, status=400)
+        except MotionCancelled as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+
+@web.middleware
+async def local_only(request, handler):
+    hosts = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+    if request.host not in hosts or request.headers.get("Origin", f"http://{request.host}") != f"http://{request.host}":
+        raise web.HTTPForbidden()
+    if request.method == "POST" and request.path != "/api/stop" and request.content_type != "application/json":
+        raise web.HTTPUnsupportedMediaType()
+    return await handler(request)
 
 
 async def create_app() -> web.Application:
     ctrl = LiveRobotApp()
     await ctrl.repl.start()
     warm_task = asyncio.create_task(ctrl.responses.warm_up())
+    monitor_task = asyncio.create_task(ctrl.monitor())
 
-    app = web.Application(client_max_size=10 * 1024 * 1024)
+    app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[local_only])
     app["ctrl"] = ctrl
     app["warm_task"] = warm_task
 
@@ -920,9 +948,10 @@ async def create_app() -> web.Application:
         ctrl._closing = True
         park = ctrl._request_park()
         warm_task.cancel()
+        monitor_task.cancel()
         if ctrl.sideband_task:
             ctrl.sideband_task.cancel()
-        await asyncio.gather(park, warm_task, *(task for task in (ctrl.sideband_task, ctrl.active_cook_task) if task),
+        await asyncio.gather(park, warm_task, monitor_task, *(task for task in (ctrl.sideband_task, ctrl.active_cook_task) if task),
                              return_exceptions=True)
         await asyncio.to_thread(ctrl.robot.close)
         await asyncio.gather(ctrl.responses.close(), ctrl.repl.close(),

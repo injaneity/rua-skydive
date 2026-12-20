@@ -1,408 +1,340 @@
-#!/usr/bin/env python3
-"""Thread-safe, hardware-safe SO-101 servo controller with cancellation and auto-park."""
-
 import glob
 import math
+import os
 import threading
 import time
-from typing import Any
+
 import serial
 
 BAUD = 1_000_000
-SERVO_IDS = [1, 2, 3, 4, 5, 6]
-JOINT_NAMES = {
-    1: "shoulder_pan",
-    2: "shoulder_lift",
-    3: "elbow_flex",
-    4: "wrist_flex",
-    5: "wrist_roll",
-    6: "gripper",
-}
-NAME_TO_ID = {v: k for k, v in JOINT_NAMES.items()}
-NAME_TO_ID.update({str(k): k for k in SERVO_IDS})
-
-INST_PING = 0x01
-INST_READ = 0x02
-INST_WRITE = 0x03
-
-ADDR_MIN_ANGLE_LIMIT = 9
-ADDR_TORQUE_ENABLE = 40
-ADDR_ACCELERATION = 41
-ADDR_GOAL_POSITION = 42
-ADDR_GOAL_TIME = 44
-ADDR_GOAL_SPEED = 46
-ADDR_PRESENT_POS = 56
-ADDR_PRESENT_VOLT = 62
-ADDR_PRESENT_TEMP = 63
-
-
-def checksum(data: bytes) -> int:
-    return (~sum(data)) & 0xFF
-
-
-def build_packet(servo_id: int, inst: int, params: bytes = b"") -> bytes:
-    length = len(params) + 2
-    body = bytes([servo_id, length, inst]) + params
-    return b"\xff\xff" + body + bytes([checksum(body)])
-
-
-def u16_le(b: bytes, offset: int = 0) -> int:
-    return b[offset] | (b[offset + 1] << 8)
-
-
-def pack_u16(val: int) -> bytes:
-    val = max(0, min(4095, int(round(val))))
-    return bytes([val & 0xFF, (val >> 8) & 0xFF])
-
-
-def find_so101_port(preferred: str = "/dev/cu.usbmodem5CF70272951") -> str | None:
-    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
-    if preferred in ports:
-        return preferred
-    return ports[0] if ports else None
+SERVO_IDS = range(1, 7)
+JOINT_NAMES = dict(zip(SERVO_IDS, ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")))
+NAME_TO_ID = {name: sid for sid, name in JOINT_NAMES.items()}
+NAME_TO_ID.update({str(sid): sid for sid in SERVO_IDS})
+INST_PING, INST_READ, INST_WRITE = 1, 2, 3
+LIMITS, TORQUE, ACCEL, GOAL, GOAL_TIME = 9, 40, 41, 42, 44
+POSITION, VOLTAGE, TEMPERATURE = 56, 62, 63
+MIN_VOLTAGE = 4.2
 
 
 class MotionCancelled(Exception):
     pass
 
 
+def find_so101_port():
+    if port := os.getenv("SO101_PORT"):
+        return port
+    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    if len(ports) != 1:
+        raise RuntimeError("Expected one SO-101 serial port. Set SO101_PORT explicitly.")
+    return ports[0]
+
+
+def build_packet(sid, instruction, params=b""):
+    body = bytes([sid, len(params) + 2, instruction]) + params
+    return b"\xff\xff" + body + bytes([~sum(body) & 255])
+
+
+def read_response(port, timeout=0.04):
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    while time.monotonic() < deadline:
+        buf.extend(port.read(port.in_waiting or 1))
+        start = buf.find(b"\xff\xff")
+        if start < 0 or len(buf) < start + 4:
+            continue
+        end = start + 4 + buf[start + 3]
+        if len(buf) >= end:
+            packet = bytes(buf[start:end])
+            if len(packet) >= 6 and sum(packet[2:]) & 255 == 255:
+                return packet
+            break
+    return None
+
+
+def u16_le(data, offset=0):
+    return int.from_bytes(data[offset:offset + 2], "little")
+
+
+def pack_u16(value):
+    return max(0, min(4095, round(value))).to_bytes(2, "little")
+
+
 class SO101Controller:
-    def __init__(self, port: str | None = None):
-        self.port = port or find_so101_port()
-        self._lock = threading.RLock()
-        self._ser: serial.Serial | None = None
-        self.cancel_event = threading.Event()
-        self.limits: dict[int, tuple[int, int]] = {}
-        self.start_pos: dict[int, int] = {}
-        self.torque_enabled = False
-        self.is_lifted = False
+    def __init__(self, port=None):
+        self.port = port
+        self._ser = None
+        self._lock = threading.Lock()
+        self._tx = threading.Lock()
+        self._ticket = threading.Event()
+        self.limits = {}
+        self.start_pos = None
+        self.torque_enabled = None
+        self.fault = None
 
-    def connect(self) -> dict[str, Any]:
-        with self._lock:
-            if self._ser and self._ser.is_open:
-                return self.state()
-            self.port = find_so101_port(self.port or "/dev/cu.usbmodem5CF70272951")
-            if not self.port:
-                raise RuntimeError("No /dev/cu.usbmodem* robot port found. Is the SO-101 plugged in?")
-            self._ser = serial.Serial(self.port, BAUD, timeout=0.02)
-            time.sleep(0.05)
-            self.limits = self._read_limits()
-            self.start_pos = self._read_positions()
-            self.torque_enabled = self._read_any_torque()
-            return self.state()
+    def cancel(self, ticket):
+        with self._tx:
+            ticket.set()
 
-    def close(self) -> None:
-        with self._lock:
-            if self._ser and self._ser.is_open:
-                try:
-                    if self.torque_enabled:
-                        self.park(force=True)
-                except Exception:
-                    pass
-                try:
-                    self._ser.close()
-                except Exception:
-                    pass
+    def _check_cancel(self):
+        if self._ticket.is_set():
+            raise MotionCancelled("Cell expired")
+
+    def _exchange(self, sid, addr, data, length=0):
+        instruction = INST_READ if length else INST_WRITE
+        packet = build_packet(sid, instruction, bytes([addr]) + data)
+        for _ in range(3):
+            self._ser.reset_input_buffer()
+            with self._tx:
+                if not length and not (addr == TORQUE and data == b"\0"):
+                    self._check_cancel()
+                if self._ser.write(packet) != len(packet):
+                    raise OSError("Short serial write")
+            reply = read_response(self._ser)
+            if reply and reply[2] == sid and len(reply) == length + 6:
+                if reply[4]:
+                    raise OSError(f"Servo {sid} error {reply[4]} at register {addr}")
+                return reply[5:-1]
+        raise OSError(f"Servo {sid} did not acknowledge register {addr}")
+
+    def _read(self, sid, addr, length=1):
+        return int.from_bytes(self._exchange(sid, addr, bytes([length]), length), "little")
+
+    def _positions(self):
+        positions = {sid: self._read(sid, POSITION, 2) for sid in SERVO_IDS}
+        if max(positions.values()) > 4095:
+            raise OSError("Invalid position")
+        return positions
+
+    def _torque(self):
+        values = [self._read(sid, TORQUE) for sid in SERVO_IDS]
+        if len(set(values)) != 1 or values[0] not in (0, 1):
+            raise OSError("Inconsistent torque readback")
+        return bool(values[0])
+
+    def _check_voltage(self):
+        minimum = min(self._read(sid, VOLTAGE) for sid in SERVO_IDS) / 10
+        if minimum < MIN_VOLTAGE:
+            raise OSError(f"Low voltage: {minimum:.1f} V")
+        return minimum
+
+    def _open(self):
+        if self._ser and self._ser.is_open:
+            return
+        self.port = self.port or find_so101_port()
+        self._ser = serial.Serial(self.port, BAUD, timeout=0.02, write_timeout=0.05, exclusive=True)
+        time.sleep(0.05)
+        self.limits = {}
+        for sid in SERVO_IDS:
+            raw = self._exchange(sid, LIMITS, b"\4", 4)
+            low, high = u16_le(raw), u16_le(raw, 2)
+            if not 0 <= low < high <= 4095:
+                raise OSError(f"Invalid limits on servo {sid}")
+            self.limits[sid] = low, high
+        self.torque_enabled = self._torque()
+        if self.torque_enabled:
+            raise OSError("Unexpected powered arm at connection")
+
+    def _check_power(self):
+        if self._torque() != self.torque_enabled:
+            raise OSError("Unexpected torque change")
+        return self._check_voltage()
+
+    def _snapshot(self):
+        positions = self._positions()
+        voltage = self._check_power()
+        return {
+            "connected": True, "port": self.port, "torque_enabled": self.torque_enabled,
+            "is_lifted": positions[2] >= 1400, "min_voltage": voltage,
+            "positions": {JOINT_NAMES[sid]: positions[sid] for sid in SERVO_IDS},
+            "positions_by_id": {str(sid): positions[sid] for sid in SERVO_IDS},
+            "limits": {JOINT_NAMES[sid]: self.limits[sid] for sid in SERVO_IDS},
+            "temps_c": {JOINT_NAMES[sid]: self._read(sid, TEMPERATURE) for sid in SERVO_IDS},
+        }
+
+    def _release(self):
+        self.torque_enabled = None
+        for sid in SERVO_IDS:
+            try:
+                self._exchange(sid, TORQUE, b"\0")
+            except Exception:
+                continue
+        self.torque_enabled = self._torque()
+        if self.torque_enabled:
+            raise OSError("Torque still enabled")
+
+    def _disconnect(self):
+        if self._ser:
+            self._ser.close()
             self._ser = None
 
-    def _ensure_open(self) -> serial.Serial:
-        if not self._ser or not self._ser.is_open:
-            self.connect()
-        assert self._ser is not None
-        return self._ser
+    def _fail(self, error):
+        self.fault = str(error)
+        self.torque_enabled = None
+        if self._ser and self._ser.is_open:
+            try:
+                self._release()
+            except Exception as exc:
+                self.fault += f"; {exc}"
+        try:
+            self._disconnect()
+        except OSError as exc:
+            self.fault += f"; {exc}"
+        return {"connected": False, "torque_enabled": self.torque_enabled, "error": self.fault}
 
-    def _read_response(self, ser: serial.Serial, timeout: float = 0.04) -> bytes | None:
-        deadline = time.monotonic() + timeout
-        buf = bytearray()
-        while time.monotonic() < deadline:
-            chunk = ser.read(ser.in_waiting or 1)
-            if chunk:
-                buf.extend(chunk)
-                idx = buf.find(b"\xff\xff")
-                if idx != -1 and len(buf) >= idx + 4:
-                    pkt_len = buf[idx + 3]
-                    total_len = idx + 4 + pkt_len
-                    if len(buf) >= total_len:
-                        pkt = bytes(buf[idx:total_len])
-                        if checksum(pkt[2:-1]) == pkt[-1]:
-                            return pkt
-                        return None
-        return None
+    def state(self):
+        with self._lock:
+            if self.fault:
+                return {"connected": False, "torque_enabled": self.torque_enabled, "error": self.fault}
+            try:
+                self._open()
+                return self._snapshot()
+            except (OSError, RuntimeError) as exc:
+                return self._fail(exc)
 
-    def _read_mem(self, sid: int, addr: int, length: int) -> bytes | None:
-        ser = self._ensure_open()
-        for _ in range(3):
-            ser.reset_input_buffer()
-            ser.write(build_packet(sid, INST_READ, bytes([addr, length])))
-            resp = self._read_response(ser)
-            if resp is not None and resp[2] == sid:
-                params = resp[5:-1]
-                if len(params) == length:
-                    return params
-        return None
+    def monitor(self):
+        with self._lock:
+            if self.torque_enabled and not self.fault:
+                try:
+                    self._check_power()
+                except Exception as exc:
+                    return self._fail(exc)
 
-    def _write_mem(self, sid: int, addr: int, data: bytes) -> bool:
-        ser = self._ensure_open()
-        for _ in range(3):
-            ser.reset_input_buffer()
-            ser.write(build_packet(sid, INST_WRITE, bytes([addr]) + data))
-            resp = self._read_response(ser)
-            if resp is not None and resp[2] == sid:
-                return True
-        return False
-
-    def _write_pos_ex(self, sid: int, pos: int, speed: int = 1200, acc: int = 40) -> bool:
-        payload = (
-            bytes([max(0, min(254, int(acc)))])
-            + pack_u16(pos)
-            + pack_u16(0)
-            + pack_u16(max(1, min(3400, int(speed))))
-        )
-        return self._write_mem(sid, ADDR_ACCELERATION, payload)
-
-    def _read_limits(self) -> dict[int, tuple[int, int]]:
-        out = {}
-        for sid in SERVO_IDS:
-            raw = self._read_mem(sid, ADDR_MIN_ANGLE_LIMIT, 4)
-            if raw is None:
-                raise RuntimeError(f"Failed to read EEPROM limits from servo {sid}")
-            out[sid] = (u16_le(raw, 0), u16_le(raw, 2))
-        return out
-
-    def _read_positions(self) -> dict[int, int]:
-        out = {}
-        for sid in SERVO_IDS:
-            raw = self._read_mem(sid, ADDR_PRESENT_POS, 2)
-            if raw is None:
-                raise RuntimeError(f"Failed to read position from servo {sid}")
-            out[sid] = u16_le(raw, 0)
-        return out
-
-    def _read_any_torque(self) -> bool:
-        for sid in SERVO_IDS:
-            raw = self._read_mem(sid, ADDR_TORQUE_ENABLE, 1)
-            if raw is None:
-                raise RuntimeError(f"Cannot verify torque on servo {sid}")
-            if raw[0]:
-                return True
-        return False
-
-    def _read_min_voltage(self) -> float:
-        volts = []
-        for sid in SERVO_IDS:
-            raw = self._read_mem(sid, ADDR_PRESENT_VOLT, 1)
-            if raw is not None:
-                volts.append(raw[0] / 10.0)
-        return min(volts) if volts else 0.0
-
-    def _check_voltage(self) -> None:
-        v = self._read_min_voltage()
-        if v < 4.2:
-            time.sleep(0.02)
-            v2 = self._read_min_voltage()
-            if v2 < 4.2:
-                raise RuntimeError(f"Low voltage ({v:.1f}V -> {v2:.1f}V) - stopping safely")
-
-    def _check_cancel(self) -> None:
-        if self.cancel_event.is_set():
-            raise MotionCancelled("Motion cancelled by STOP")
-
-    def _resolve_pose(self, pose: dict[Any, Any], margin: int = 40) -> dict[int, int]:
-        resolved: dict[int, int] = {}
-        for k, v in pose.items():
-            sid = k if isinstance(k, int) else NAME_TO_ID.get(str(k))
-            if sid not in SERVO_IDS:
-                raise ValueError(f"Unknown joint '{k}'. Valid: {list(JOINT_NAMES.values())} or 1..6")
-            lo, hi = self.limits[sid]
-            eff_lo = min(lo + margin, (lo + hi) // 2)
-            eff_hi = max(hi - margin, (lo + hi) // 2)
-            resolved[sid] = max(eff_lo, min(eff_hi, int(round(float(v)))))
+    def _resolve_pose(self, pose, margin=40):
+        if not isinstance(pose, dict) or not pose:
+            raise ValueError("Expected a non-empty pose")
+        resolved = {}
+        for key, value in pose.items():
+            sid = NAME_TO_ID.get(str(key))
+            if not sid:
+                raise ValueError(f"Unknown joint: {key}")
+            low, high = self.limits[sid]
+            pad = min(margin, (high - low) // 2)
+            resolved[sid] = max(low + pad, min(high - pad, round(float(value))))
         return resolved
 
-    def state(self) -> dict[str, Any]:
-        with self._lock:
-            if not self._ser or not self._ser.is_open:
-                try:
-                    self.connect()
-                except Exception as e:
-                    return {"connected": False, "error": str(e)}
-            positions = self._read_positions()
-            volts = {}
-            temps = {}
+    def _goal(self, sid, position, speed, acc):
+        self._exchange(sid, ACCEL, bytes([acc]) + pack_u16(position) + b"\0\0" + pack_u16(speed))
+
+    def _enable(self):
+        self._check_power()
+        if self.torque_enabled:
+            return
+        self.start_pos = self._positions()
+        if self.start_pos[2] >= 1400:
+            raise ValueError("Start with the arm supported in its resting pose")
+        for sid, position in self.start_pos.items():
+            self._goal(sid, position, 450, 20)
+        time.sleep(0.03)
+        try:
             for sid in SERVO_IDS:
-                v = self._read_mem(sid, ADDR_PRESENT_VOLT, 1)
-                t = self._read_mem(sid, ADDR_PRESENT_TEMP, 1)
-                volts[JOINT_NAMES[sid]] = round(v[0] / 10.0, 1) if v else None
-                temps[JOINT_NAMES[sid]] = t[0] if t else None
-            return {
-                "connected": True,
-                "port": self.port,
-                "torque_enabled": self.torque_enabled,
-                "is_lifted": self.is_lifted,
-                "min_voltage": min((x for x in volts.values() if x is not None), default=0.0),
-                "positions": {JOINT_NAMES[sid]: positions[sid] for sid in SERVO_IDS},
-                "positions_by_id": {str(sid): positions[sid] for sid in SERVO_IDS},
-                "limits": {JOINT_NAMES[sid]: list(self.limits[sid]) for sid in SERVO_IDS},
-                "temps_c": temps,
-            }
+                self._exchange(sid, TORQUE, b"\1")
+            if not self._torque():
+                raise OSError("Torque did not engage")
+            self.torque_enabled = True
+        except MotionCancelled:
+            self._release()
+            raise
+        time.sleep(0.08)
 
-    def enable_torque(self) -> dict[str, Any]:
-        with self._lock:
-            self._check_cancel()
-            self._ensure_open()
-            self._check_voltage()
-            if not self.torque_enabled:
-                pos = self._read_positions()
-                # Remember parked starting pose if not yet lifted
-                if not self.is_lifted:
-                    self.start_pos = dict(pos)
-                for sid in SERVO_IDS:
-                    self._check_cancel()
-                    self._write_pos_ex(sid, pos[sid], speed=450, acc=20)
-                time.sleep(0.03)
-                self._check_cancel()
-                for sid in SERVO_IDS:
-                    self._write_mem(sid, ADDR_TORQUE_ENABLE, bytes([1]))
-                self.torque_enabled = True
-                time.sleep(0.08)
-            return self.state()
-
-    def move(
-        self,
-        pose: dict[Any, Any],
-        duration: float = 0.8,
-        margin: int = 40,
-        rate_hz: float = 25.0,
-        check_voltage: bool = True,
-        allow_during_cancel: bool = False,
-    ) -> dict[str, Any]:
+    def _move(self, pose, duration, margin=40, speed=900):
+        target = self._resolve_pose(pose, margin)
         duration = max(0.05, min(6.0, float(duration)))
-        with self._lock:
-            self._ensure_open()
-            if not allow_during_cancel:
-                self._check_cancel()
-            if not self.torque_enabled:
-                self.enable_torque()
+        self._enable()
+        current = self._positions()
+        for sid in target:
+            self._exchange(sid, ACCEL, bytes([25]))
+            self._exchange(sid, GOAL_TIME, b"\0\0" + pack_u16(speed))
+        steps = max(1, round(duration * 25))
+        start = time.monotonic()
+        for step in range(1, steps + 1):
+            alpha = (1 - math.cos(math.pi * step / steps)) / 2
+            for sid, goal in target.items():
+                position = current[sid] + (goal - current[sid]) * alpha
+                self._exchange(sid, GOAL, pack_u16(position))
+            if step % 8 == 0:
+                self._check_voltage()
+            if self._ticket.wait(start + step * duration / steps - time.monotonic()):
+                raise MotionCancelled("Motion cancelled")
 
-            cur = self._read_positions()
-            target_partial = self._resolve_pose(pose, margin=margin)
-            target = {sid: target_partial.get(sid, cur[sid]) for sid in SERVO_IDS}
+    def _lift(self):
+        if self._read(2, POSITION, 2) < 1400:
+            self._move({1: 2047, 2: 1450, 3: 2700, 4: 2450, 5: 2047}, 1.2)
+        self._move({1: 2047, 2: 1860, 3: 2120, 4: 2047, 5: 2047, 6: 1850}, 1.1)
 
-            for sid in SERVO_IDS:
-                if not allow_during_cancel:
-                    self._check_cancel()
-                self._write_mem(sid, ADDR_ACCELERATION, bytes([25]))
-                self._write_mem(sid, ADDR_GOAL_TIME, pack_u16(0))
-                self._write_mem(sid, ADDR_GOAL_SPEED, pack_u16(900))
-
-            steps = max(1, int(round(duration * rate_hz)))
-            dt = duration / steps
-            t0 = time.monotonic()
-            for i in range(1, steps + 1):
-                if not allow_during_cancel:
-                    self._check_cancel()
-                alpha = 0.5 * (1.0 - math.cos(math.pi * i / steps))
-                for sid in target_partial:
-                    if not allow_during_cancel:
-                        self._check_cancel()
-                    val = int(round(cur[sid] + (target[sid] - cur[sid]) * alpha))
-                    self._write_mem(sid, ADDR_GOAL_POSITION, pack_u16(val))
-                if check_voltage and i % 12 == 0:
-                    self._check_voltage()
-                sleep_s = (t0 + i * dt) - time.monotonic()
-                if sleep_s > 0:
-                    if allow_during_cancel:
-                        time.sleep(sleep_s)
-                    else:
-                        if self.cancel_event.wait(sleep_s):
-                            raise MotionCancelled("Motion cancelled by STOP")
-
-            return self.state()
-
-    def snap(self, pose: dict[Any, Any], speed: int = 3400, acc: int = 254, wait: float = 0.0) -> dict[str, Any]:
-        with self._lock:
-            self._ensure_open()
-            self._check_cancel()
-            if not self.torque_enabled:
-                self.enable_torque()
-            resolved = self._resolve_pose(pose, margin=50)
-            self._check_voltage()
-            for sid, val in resolved.items():
-                self._check_cancel()
-                self._write_pos_ex(sid, val, speed=min(3400, max(50, int(speed))), acc=min(254, max(1, int(acc))))
-            if wait > 0:
-                if self.cancel_event.wait(min(3.0, float(wait))):
-                    raise MotionCancelled("Motion cancelled by STOP")
-            return self.state()
-
-    def lift(self) -> dict[str, Any]:
-        with self._lock:
-            self._ensure_open()
-            self._check_cancel()
-            self.enable_torque()
-            pos = self._read_positions()
-            if pos[2] < 1400:
-                self.move({1: 2047, 2: 1450, 3: 2700, 4: 2450, 5: 2047}, duration=1.2)
-            self.move({1: 2047, 2: 1860, 3: 2120, 4: 2047, 5: 2047, 6: 1850}, duration=1.1)
-            self.is_lifted = True
-            return self.state()
-
-    def gripper(self, open_frac: float, duration: float = 0.4) -> dict[str, Any]:
-        open_frac = max(0.0, min(1.0, float(open_frac)))
-        with self._lock:
-            self._ensure_open()
-            lo, hi = self.limits[6]
-            target = int(round((lo + 50) + open_frac * ((hi - 50) - (lo + 50))))
-            return self.move({6: target}, duration=duration)
-
-    def look(self, pan_deg: float = 0.0, tilt_deg: float = 0.0, duration: float = 0.6) -> dict[str, Any]:
-        """Aim wrist camera: pan_deg (-70..70), tilt_deg (-60..60, positive = look up)."""
-        pan_deg = max(-70.0, min(70.0, float(pan_deg)))
-        tilt_deg = max(-60.0, min(60.0, float(tilt_deg)))
-        ticks_per_deg = 4096.0 / 360.0
-        pan = int(round(2047 + pan_deg * ticks_per_deg))
-        wrist = int(round(2047 - tilt_deg * ticks_per_deg))
-        return self.move({1: pan, 4: wrist}, duration=duration)
-
-    def wave(self, cycles: int = 2) -> dict[str, Any]:
+    def _wave(self, cycles=2):
         cycles = max(1, min(6, int(cycles)))
-        with self._lock:
-            if not self.is_lifted:
-                self.lift()
-            for _ in range(cycles):
-                self.move({1: 2280, 4: 1720, 5: 2350, 6: 2200}, duration=0.55)
-                self.move({1: 1810, 4: 2350, 5: 1750, 6: 1650}, duration=0.55)
-            return self.move({1: 2047, 4: 2047, 5: 2047, 6: 1850}, duration=0.5)
+        if self._read(2, POSITION, 2) < 1400:
+            self._lift()
+        for _ in range(cycles):
+            self._move({1: 2280, 4: 1720, 5: 2350, 6: 2200}, 0.55)
+            self._move({1: 1810, 4: 2350, 5: 1750, 6: 1650}, 0.55)
+        self._move({1: 2047, 4: 2047, 5: 2047, 6: 1850}, 0.5)
 
-    def park(self, force: bool = False) -> dict[str, Any]:
+    def _look(self, pan_deg=0, tilt_deg=0, duration=0.6):
+        pan = max(-70, min(70, float(pan_deg)))
+        tilt = max(-60, min(60, float(tilt_deg)))
+        self._move({1: 2047 + pan * 4096 / 360, 4: 2047 - tilt * 4096 / 360}, duration)
+
+    def _gripper(self, open_frac=0.5, duration=0.4):
+        low, high = self.limits[6]
+        fraction = max(0.0, min(1.0, float(open_frac)))
+        self._move({6: low + 50 + fraction * (high - low - 100)}, duration)
+
+    def _snap(self, pose, speed=3400, acc=254, wait=0):
+        speed = max(50, min(3400, int(speed)))
+        acc = max(1, min(254, int(acc)))
+        wait = min(3, float(wait))
+        target = self._resolve_pose(pose, 50)
+        self._enable()
+        for sid, goal in target.items():
+            self._goal(sid, goal, speed, acc)
+        deadline = time.monotonic() + wait
+        while (remaining := deadline - time.monotonic()) > 0:
+            if self._ticket.wait(min(0.25, remaining)):
+                raise MotionCancelled("Snap cancelled")
+            self._check_voltage()
+
+    def command(self, ticket, method, args):
         with self._lock:
-            if not self._ser or not self._ser.is_open:
-                return {"connected": False, "torque_enabled": False}
-            if self.torque_enabled:
-                try:
-                    pos = self._read_positions()
-                    rest = self.start_pos or {1: 2047, 2: 960, 3: 3120, 4: 2800, 5: 2047, 6: 1410}
-                    if pos[2] > 1450:
-                        self.move(
-                            {1: rest[1], 2: 1450, 3: 2700, 4: rest[4], 5: 2047, 6: rest[6]},
-                            duration=1.1, margin=10, check_voltage=False, allow_during_cancel=True,
-                        )
-                    self.move(
-                        rest, duration=1.3, margin=0, check_voltage=False, allow_during_cancel=True
-                    )
+            self._ticket = ticket
+            self._check_cancel()
+            if self.fault:
+                raise RuntimeError(self.fault)
+            actions = {"enable": self._enable, "lift": self._lift, "wave": self._wave, "snap": self._snap, "look": self._look,
+                       "gripper": self._gripper, "move": lambda pose, duration=0.8: self._move(pose, duration)}
+            try:
+                self._open()
+                if method != "state":
+                    actions[method](**args)
+                return self._snapshot()
+            except (OSError, RuntimeError) as exc:
+                return self._fail(exc)
+
+    def stop_and_park(self):
+        with self._lock:
+            self._ticket = threading.Event()
+            try:
+                self._open()
+                if self.torque_enabled and self.start_pos and not self.fault:
+                    if self._read(2, POSITION, 2) > 1450:
+                        self._move({**self.start_pos, 2: 1450, 3: 2700, 5: 2047}, 1.1, 10)
+                    self._move(self.start_pos, 1.3, 0)
                     time.sleep(0.2)
-                finally:
-                    for sid in SERVO_IDS:
-                        self._write_mem(sid, ADDR_TORQUE_ENABLE, bytes([0]))
-                    self.torque_enabled = False
-                    self.is_lifted = False
-            else:
-                for sid in SERVO_IDS:
-                    self._write_mem(sid, ADDR_TORQUE_ENABLE, bytes([0]))
-                self.is_lifted = False
-            self.torque_enabled = self._read_any_torque()
-            return self.state()
+                self._release()
+                state = self._snapshot()
+                if state["is_lifted"] or state["torque_enabled"]:
+                    raise OSError("Resting pose and torque off not confirmed")
+                self.fault = None
+                self.start_pos = None
+                return state
+            except Exception as exc:
+                return self._fail(exc)
 
-    def stop_and_park(self) -> dict[str, Any]:
-        self.cancel_event.set()
-        return self.park(force=True)
+    def close(self):
+        with self._lock:
+            try:
+                if self._ser and self.torque_enabled is not False:
+                    self._release()
+            finally:
+                self._disconnect()
