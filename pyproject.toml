@@ -1,10 +1,12 @@
 [project]
 name = "rua-skydive"
 version = "0.2.0"
-description = "Lean voice + wrist-camera live control for an SO-101 robot arm using GPT-Live-1.2, GPT-6.2-Sol Ultrafast, and a live Node.js Code Mode REPL."
+description = "SO-101 wrist-camera control with local Moonshine Tiny streaming speech recognition, GPT-6.2-Astra and a Node.js REPL."
 requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.10",
+    "moonshine-voice==0.1.6",
+    "numpy>=2.0",
     "pyserial>=3.5",
     "websockets>=13.0",
 ]

@@ -112,6 +112,29 @@
       width: min(92vw, 600px);
     }
 
+    #subtitles {
+      max-width: 100%;
+      padding: 8px 18px;
+      border-radius: 16px;
+      background: rgba(7, 11, 17, .48);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      text-shadow: 0 1px 3px #000, 0 2px 7px #0008;
+      color: white;
+      font-size: clamp(22px, 2.5vw, 26px);
+      line-height: 1.24;
+      text-align: center;
+      text-wrap: balance;
+      overflow-wrap: anywhere;
+      font-weight: 700;
+      opacity: 0;
+      transition: opacity .4s ease;
+      pointer-events: none;
+    }
+    #subtitles.show { opacity: 1; transition-duration: .08s; }
+    #subtitles.show.interim { opacity: .8; }
+    #subtitleText { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+
     #caption {
       max-width: 100%;
       padding: 8px 16px;
@@ -181,12 +204,17 @@
     .btn-ghost:hover { background: rgba(255, 255, 255, 0.18); }
     .btn-ghost.muted { background: rgba(239, 68, 68, 0.28); color: #fecaca; }
 
+    #notice { font-size: 12px; text-shadow: 0 1px 4px black; }
     .hidden { display: none !important; }
+    @media (max-width: 440px) {
+      .btn { padding: 10px 13px; font-size: 13px; }
+      .dock { gap: 5px; }
+      .icon-btn { max-width: 48vw; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    }
   </style>
 </head>
 <body>
   <video id="camVideo" autoplay playsinline muted></video>
-  <audio id="remoteAudio" autoplay></audio>
   <div class="vignette"></div>
 
   <div class="top-left">
@@ -195,352 +223,290 @@
   </div>
 
   <div class="top-right">
-    <button id="switchCamBtn" class="icon-btn" title="Switch camera">Camera</button>
+    <button id="switchCamBtn" class="icon-btn" title="Reconnect wrist camera">Camera</button>
   </div>
 
   <div class="bottom-ui">
-    <div id="caption"></div>
+    <div id="subtitles"><span id="subtitleText" aria-live="polite" aria-atomic="true"></span></div>
+    <div id="caption" role="status"></div>
+    <div id="notice">Talking saves transcripts and wrist snapshots locally.</div>
     <div class="dock">
       <button id="talkBtn" class="btn btn-talk">Start Talking</button>
       <button id="muteBtn" class="btn btn-ghost hidden">Mute</button>
       <button id="parkBtn" class="btn btn-ghost">Park</button>
     </div>
   </div>
-
   <script>
-    const camVideo = document.getElementById("camVideo");
-    const remoteAudio = document.getElementById("remoteAudio");
-    const statusDot = document.getElementById("statusDot");
-    const statusText = document.getElementById("statusText");
-    const caption = document.getElementById("caption");
-    const talkBtn = document.getElementById("talkBtn");
-    const muteBtn = document.getElementById("muteBtn");
-    const parkBtn = document.getElementById("parkBtn");
-    const switchCamBtn = document.getElementById("switchCamBtn");
+    const byId = id => document.getElementById(id);
+    const video = byId('camVideo'), camera = byId('switchCamBtn');
+    const talk = byId('talkBtn'), mute = byId('muteBtn'), park = byId('parkBtn');
+    const caption = byId('caption');
+    const subtitles = byId('subtitles'), subtitleText = byId('subtitleText');
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 480;
+    const context = canvas.getContext('2d');
+    let session = null, wrist = null, captionTimer, subtitleTimer, acting = false, connecting = false;
 
-    let audioStream = null;
-    let videoStream = null;
-    let cameras = [];
-    let activeCamIdx = 0;
-    let pc = null;
-    let dc = null;
-    let frameTimer = null;
-    let captionTimer = null;
-    let micMuted = false;
-    let isLive = false;
-    let isActing = false;
+    function subtitle(text, final) {
+      if (!text) return;
+      const words = text.trim().split(/\s+/);
+      subtitleText.textContent = words.join(' ');
+      while (words.length > 1 && subtitleText.scrollHeight > subtitleText.clientHeight + 1) {
+        words.shift();
+        subtitleText.textContent = '… ' + words.join(' ');
+      }
+      subtitles.classList.toggle('interim', !final);
+      subtitles.classList.add('show');
+      clearTimeout(subtitleTimer);
+      subtitleTimer = setTimeout(() => subtitles.classList.remove('show'), 4500);
+    }
 
-    const canvas = document.createElement("canvas");
-    const ctx = canvas.getContext("2d");
-
-    function showCaption(text, persist = false) {
+    function show(text, persist = false) {
       if (!text) return;
       caption.textContent = text;
-      caption.classList.add("show");
-      if (captionTimer) clearTimeout(captionTimer);
-      if (!persist) {
-        captionTimer = setTimeout(() => caption.classList.remove("show"), 5500);
-      }
+      caption.classList.add('show');
+      clearTimeout(captionTimer);
+      if (!persist) captionTimer = setTimeout(() => caption.classList.remove('show'), 5000);
     }
 
-    function updateStatus() {
-      if (isActing) {
-        statusDot.className = "dot acting";
-        statusText.textContent = "Moving...";
-      } else if (isLive) {
-        statusDot.className = "dot live";
-        statusText.textContent = micMuted ? "Muted" : "Listening";
-      } else {
-        statusDot.className = "dot";
-        statusText.textContent = "Ready";
-      }
+    function update() {
+      const live = !!session?.id, muted = session?.muted;
+      byId('statusDot').className = acting ? 'dot acting' : live && !muted ? 'dot live' : 'dot';
+      byId('statusText').textContent = connecting ? 'Starting…' : muted ? 'Muted' : acting ? 'Working…' : live ? 'Listening' : 'Ready';
+      talk.textContent = live ? 'End' : 'Start Talking';
+      talk.disabled = connecting;
+      talk.classList.toggle('live', live);
+      mute.classList.toggle('hidden', !live);
+      mute.classList.toggle('muted', !!muted);
+      mute.textContent = muted ? 'Unmute' : 'Mute';
+      byId('notice').textContent = live && !muted ? 'Recording transcripts and wrist snapshots locally' : 'Talking saves transcripts and wrist snapshots locally.';
     }
 
-    function findRobotCameraIndex(list) {
-      // 1. Exact match for SO-101 wrist camera (SHUNCCM / Sunplus / USB / UVC)
-      let idx = list.findIndex((c) => /shunccm|1bcf|2281|usb|uvc/i.test(c.label));
-      if (idx !== -1) return idx;
-      // 2. Otherwise any external camera that is NOT built-in FaceTime / iPhone / Desk View
-      idx = list.findIndex((c) => c.label && !/facetime|built-in|iphone|desk view|virtual|obs/i.test(c.label));
-      return idx;
-    }
-
-    async function openVideoDevice(deviceId) {
-      if (videoStream) {
-        videoStream.getTracks().forEach((t) => t.stop());
-        videoStream = null;
-        // Give macOS UVCAssistant a brief pause to release the USB camera cleanly
-        await new Promise((r) => setTimeout(r, 200));
-      }
-
-      // Use low-bandwidth 640x480 @ 15fps first — avoids USB 2.0 hub bandwidth drops on UVC cams
-      const preferred = deviceId
-        ? { deviceId: { exact: deviceId }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 30 } }
-        : { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 30 } };
+    const isWrist = label => /shunccm/i.test(label) || (/1bcf/i.test(label) && /2281/i.test(label));
+    async function connectCamera() {
+      if (camera.disabled || session) return;
+      camera.disabled = true;
       try {
-        videoStream = await navigator.mediaDevices.getUserMedia({ video: preferred, audio: false });
-      } catch {
-        const fallback = deviceId ? { deviceId: { exact: deviceId } } : true;
-        videoStream = await navigator.mediaDevices.getUserMedia({ video: fallback, audio: false });
-      }
-
-      const vTrack = videoStream.getVideoTracks()[0];
-      camVideo.srcObject = videoStream;
-      camVideo.muted = true;
-      await camVideo.play().catch(() => {});
-
-      const updateCamPill = () => {
-        const name = vTrack?.label ? vTrack.label.replace(/\s*\(.*?\)\s*/g, "") : "Camera";
-        const w = camVideo.videoWidth || vTrack?.getSettings()?.width || 0;
-        const h = camVideo.videoHeight || vTrack?.getSettings()?.height || 0;
-        switchCamBtn.textContent = w ? `${name} · ${w}×${h}` : name;
-      };
-      updateCamPill();
-      camVideo.onloadedmetadata = () => {
-        camVideo.play().catch(() => {});
-        updateCamPill();
-      };
-      if (vTrack) {
-        vTrack.onmute = () => showCaption("Camera signal interrupted — check USB cable or click camera pill");
-        vTrack.onunmute = () => {
-          camVideo.play().catch(() => {});
-          updateCamPill();
-        };
-      }
-
-      if (pc && vTrack) {
-        const sender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-        if (sender) await sender.replaceTrack(vTrack);
-      }
-      return vTrack;
-    }
-
-    async function initAudio() {
-      if (!audioStream) {
-        audioStream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: false,
-        });
-        audioStream.getAudioTracks().forEach((t) => (t.enabled = !micMuted));
-      }
-    }
-
-    async function initMedia(forceDeviceId = null) {
-      // Check already-visible camera labels first
-      let devices = await navigator.mediaDevices.enumerateDevices();
-      cameras = devices.filter((d) => d.kind === "videoinput");
-
-      // If labels are hidden (permission not yet granted), do a quick unlock pass
-      if (!cameras.some((c) => c.label)) {
-        const tmp = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
-        tmp.getTracks().forEach((t) => t.stop());
-        await new Promise((r) => setTimeout(r, 250));
-        devices = await navigator.mediaDevices.enumerateDevices();
-        cameras = devices.filter((d) => d.kind === "videoinput");
-      }
-
-      let targetId = forceDeviceId;
-      if (!targetId) {
-        const robotIdx = findRobotCameraIndex(cameras);
-        if (robotIdx !== -1) {
-          activeCamIdx = robotIdx;
-          targetId = cameras[robotIdx].deviceId;
-        } else if (cameras.length > 0) {
-          activeCamIdx = 0;
-          targetId = cameras[0].deviceId;
+        wrist?.stop();
+        wrist = null;
+        video.srcObject = null;
+        let devices = await navigator.mediaDevices.enumerateDevices();
+        if (!devices.some(device => device.kind === 'videoinput' && device.label)) {
+          const permission = await navigator.mediaDevices.getUserMedia({video:true, audio:false});
+          permission.getTracks().forEach(track => track.stop());
+          devices = await navigator.mediaDevices.enumerateDevices();
         }
+        const target = devices.find(device => device.kind === 'videoinput' && /shunccm/i.test(device.label)) ||
+          devices.find(device => device.kind === 'videoinput' && isWrist(device.label));
+        if (!target) throw Error();
+        const stream = await navigator.mediaDevices.getUserMedia({audio:false, video:{
+          deviceId:{exact:target.deviceId}, width:{ideal:640}, height:{ideal:480}, frameRate:{ideal:15, max:15}
+        }});
+        const [track] = stream.getVideoTracks();
+        if (!isWrist(track.label)) { track.stop(); throw Error(); }
+        wrist = track;
+        video.srcObject = stream;
+        await video.play();
+        camera.textContent = `SHUNCCM · ${video.videoWidth}×${video.videoHeight}`;
+        track.onended = track.onmute = () => {
+          if (track !== wrist) return;
+          if (session) end(session);
+          camera.textContent = 'Reconnect';
+          show('Wrist camera interrupted. Check USB and reconnect.', true);
+        };
+      } catch {
+        wrist?.stop();
+        wrist = null;
+        camera.textContent = 'Reconnect';
+        show('Connect the SHUNCCM wrist camera, then tap Reconnect.', true);
+      } finally {
+        camera.disabled = false;
       }
-
-      const vTrack = await openVideoDevice(targetId);
-      const actualId = vTrack?.getSettings()?.deviceId;
-      const actualIdx = cameras.findIndex((c) => c.deviceId === actualId);
-      if (actualIdx !== -1) activeCamIdx = actualIdx;
     }
 
-    function startFrameSync() {
-      if (frameTimer) clearInterval(frameTimer);
-      frameTimer = setInterval(() => {
-        if (!camVideo.videoWidth || !camVideo.videoHeight) return;
-        const w = 480;
-        const h = Math.round((camVideo.videoHeight / camVideo.videoWidth) * w);
-        canvas.width = w;
-        canvas.height = h;
-        ctx.drawImage(camVideo, 0, 0, w, h);
-        fetch("/api/frame", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ data_url: canvas.toDataURL("image/jpeg", 0.72) }),
-        }).catch(() => {});
-      }, 900);
+    function drain(active) {
+      if (active !== session || active.socket.readyState !== WebSocket.OPEN) return;
+      clearTimeout(active.retry);
+      const socket = active.socket;
+      if (active.samples.length && Date.now() - active.samples[0].time > 200) {
+        active.samples.length = 0;
+        socket.send('gap');
+      }
+      while (active.samples.length && socket.bufferedAmount < 6490) socket.send(active.samples.shift().packet);
+      if (active.jpeg && !active.samples.length && !socket.bufferedAmount) {
+        if (Date.now() - active.jpeg.time < 145) socket.send(active.jpeg.packet);
+        active.jpeg = null;
+      }
+      if (active.samples.length || active.jpeg) active.retry = setTimeout(() => drain(active), 5);
     }
 
-    async function toggleLive() {
-      if (pc) {
-        pc.close();
-        pc = null;
-        dc = null;
-        isLive = false;
-        talkBtn.textContent = "Start Talking";
-        talkBtn.classList.remove("live");
-        muteBtn.classList.add("hidden");
-        updateStatus();
-        showCaption("Disconnected");
+    const thumbnail = document.createElement('canvas');
+    thumbnail.width = 32;
+    thumbnail.height = 24;
+    const pixels = thumbnail.getContext('2d', {willReadFrequently:true});
+
+    function snapshot(active, now, metadata) {
+      if (active !== session || !active.id) return;
+      video.requestVideoFrameCallback((time, frame) => snapshot(active, time, frame));
+      if (active.muted || active.encoding) return;
+      if (!wrist || !isWrist(wrist.label) || wrist.muted || wrist.readyState !== 'live' || video.readyState < 2) {
+        end(active);
+        show('Wrist camera lost. Check the arm.');
         return;
       }
-
-      talkBtn.disabled = true;
-      talkBtn.textContent = "Connecting...";
-      try {
-        await initAudio();
-        if (!videoStream) await initMedia();
-        startFrameSync();
-
-        pc = new RTCPeerConnection();
-        pc.ontrack = (e) => {
-          remoteAudio.srcObject = e.streams[0];
-          remoteAudio.play().catch(() => {});
-        };
-        pc.onconnectionstatechange = () => {
-          const st = pc?.connectionState;
-          isLive = st === "connected";
-          updateStatus();
-          if (st === "connected") {
-            showCaption("Connected — just talk to it!");
-          } else if (st === "failed" || st === "disconnected") {
-            showCaption("Connection lost");
-          }
-        };
-
-        for (const track of audioStream.getAudioTracks()) {
-          pc.addTrack(track, audioStream);
-        }
-        for (const track of videoStream.getVideoTracks()) {
-          const transceiver = pc.addTransceiver(track, { direction: "sendonly", streams: [videoStream] });
-          if (RTCRtpSender.getCapabilities) {
-            const caps = RTCRtpSender.getCapabilities("video");
-            if (caps?.codecs) {
-              const h264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === "video/h264");
-              const others = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== "video/h264");
-              if (h264.length && transceiver.setCodecPreferences) {
-                transceiver.setCodecPreferences([...h264, ...others]);
-              }
-            }
-          }
-        }
-
-        dc = pc.createDataChannel("oai-events");
-        let liveSessionId;
-        dc.onmessage = (e) => {
-          try {
-            const evt = JSON.parse(e.data);
-            if (liveSessionId && evt.type && !evt.type.includes("audio.delta")) {
-              fetch("/api/client-event", {
-                method: "POST",
-                headers: { "Content-Type": "application/json", "X-Live-Session": liveSessionId },
-                body: JSON.stringify(evt),
-              }).catch(() => {});
-            }
-          } catch {}
-        };
-
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-
-        await new Promise((resolve) => {
-          if (pc.iceGatheringState === "complete") return resolve();
-          const timer = setTimeout(resolve, 1500);
-          pc.onicegatheringstatechange = () => {
-            if (pc.iceGatheringState === "complete") {
-              clearTimeout(timer);
-              resolve();
-            }
-          };
-        });
-
-        const res = await fetch("/api/session", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sdp: pc.localDescription.sdp, voice: "marin" }),
-        });
-        const data = await res.json();
-        if (!res.ok || !data.sdp) throw new Error(JSON.stringify(data.error || data));
-
-        liveSessionId = data.session_id;
-        await pc.setRemoteDescription({ type: "answer", sdp: data.sdp });
-        isLive = true;
-        talkBtn.textContent = "End";
-        talkBtn.classList.add("live");
-        muteBtn.classList.remove("hidden");
-        updateStatus();
-      } catch (err) {
-        if (pc) { pc.close(); pc = null; }
-        isLive = false;
-        talkBtn.textContent = "Start Talking";
-        talkBtn.classList.remove("live");
-        muteBtn.classList.add("hidden");
-        updateStatus();
-        showCaption(`Error: ${err.message || err}`);
-      } finally {
-        talkBtn.disabled = false;
+      if (!active.refresh && now - active.last < 165) return;
+      pixels.drawImage(video, 0, 0, 32, 24);
+      const image = pixels.getImageData(0, 0, 32, 24).data;
+      let difference = 0;
+      if (active.previous) {
+        for (let index = 0; index < image.length; index++) difference += Math.abs(image[index] - active.previous[index]);
       }
+      if (!active.refresh && !acting && difference < 32 * 24 * 3 * 4 && now - active.last < 990) return;
+      active.previous = image;
+      active.last = now;
+      active.refresh = false;
+      active.encoding = true;
+      const time = Math.round(performance.timeOrigin + (metadata.captureTime ?? metadata.presentationTime ?? now));
+      const header = new DataView(new ArrayBuffer(9));
+      header.setUint8(0, 74);
+      header.setBigUint64(1, BigInt(time));
+      context.drawImage(video, 0, 0, 640, 480);
+      canvas.toBlob(blob => {
+        active.encoding = false;
+        if (session !== active || active.muted || !blob || blob.size > 250000) return;
+        active.jpeg = {time, packet:new Blob([header, blob])};
+        drain(active);
+      }, 'image/jpeg', .72);
     }
 
-    function connectUIWS() {
-      const ws = new WebSocket(`ws://${location.host}/ws/ui`);
-      ws.onmessage = (e) => {
-        const msg = JSON.parse(e.data);
-        if (msg.type === "cook_status") {
-          isActing = !!msg.data.running;
-          updateStatus();
-          if (msg.data.summary && !msg.data.running) {
-            showCaption(msg.data.summary);
-          }
-        } else if (msg.type === "repl_start") {
-          isActing = true;
-          updateStatus();
-          showCaption(msg.data.explanation || "Moving...", true);
-        } else if (msg.type === "transcript") {
-          showCaption(msg.data.text);
-        }
+    async function stop(id) {
+      try {
+        const response = await fetch('/api/stop', {method:'POST', keepalive:true,
+          headers:id ? {'X-Live-Session':id} : {}});
+        if (!response.ok || !(await response.json()).ok) throw Error();
+        if (!session || session.id === id) { acting = false; update(); show('Parked. Torque off.'); }
+      } catch { show('Park not confirmed. Check the arm.', true); }
+    }
+
+    function end(active) {
+      if (!active || active !== session) return;
+      session = null;
+      connecting = false;
+      acting = false;
+      clearTimeout(subtitleTimer);
+      subtitles.classList.remove('show');
+      clearTimeout(active.retry);
+      clearInterval(active.sync);
+      clearTimeout(active.timeout);
+      if (active.id) stop(active.id);
+      if (active.socket?.readyState === WebSocket.OPEN) active.socket.send('end');
+      active.socket?.close();
+      active.stream?.getTracks().forEach(track => track.stop());
+      active.node?.disconnect();
+      active.audio?.close().catch(() => {});
+      update();
+    }
+
+    async function start() {
+      if (session) return end(session);
+      if (camera.disabled || !wrist || wrist.muted || wrist.readyState !== 'live') {
+        show('Reconnect the wrist camera before talking.');
+        return;
+      }
+      const active = session = {muted:false, samples:[], refresh:true, last:0};
+      connecting = true;
+      update();
+      const failure = () => {
+        if (active !== session) return;
+        end(active);
+        show('Voice offline. Check microphone access and the local server.', true);
       };
-      ws.onclose = () => setTimeout(connectUIWS, 1500);
+      try {
+        const audio = active.audio = new AudioContext({sampleRate:16000, latencyHint:'interactive'});
+        if (audio.sampleRate !== 16000) throw Error();
+        await audio.resume();
+        await audio.audioWorklet.addModule('/audio-worklet.js');
+        const stream = await navigator.mediaDevices.getUserMedia({video:false, audio:{
+          channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:true
+        }});
+        if (session !== active) { stream.getTracks().forEach(track => track.stop()); return; }
+        active.stream = stream;
+        const [mic] = stream.getAudioTracks();
+        mic.onended = failure;
+        mic.onmute = () => { if (!active.muted) failure(); };
+        const node = active.node = new AudioWorkletNode(audio, 'pcm16', {numberOfOutputs:0});
+        node.onprocessorerror = failure;
+        const socket = active.socket = new WebSocket(`ws://${location.host}/ws/media`);
+        active.timeout = setTimeout(failure, 5000);
+        socket.onclose = socket.onerror = failure;
+        socket.onmessage = ({data}) => {
+          if (active !== session) return;
+          const message = JSON.parse(data);
+          if (message.type === 'caption') show(message.text);
+          if (message.type === 'subtitle') subtitle(message.text, message.final);
+          if (message.type === 'refresh') active.refresh = true;
+          statusMessage(message);
+          if (message.type !== 'ready' || active.id) return;
+          clearTimeout(active.timeout);
+          active.id = message.session_id;
+          connecting = false;
+          update();
+          socket.send('camera:' + wrist.label);
+          video.requestVideoFrameCallback((time, frame) => snapshot(active, time, frame));
+          active.sync = setInterval(() => {
+            if (active.muted && socket.readyState === WebSocket.OPEN) socket.send('idle');
+          }, 400);
+          node.port.onmessage = ({data:{pcm, time:created}}) => {
+            if (session !== active || active.muted || socket.readyState !== WebSocket.OPEN) return;
+            if (active.samples.length >= 10 || audio.currentTime - created > .2) return failure();
+            const time = Date.now() - Math.max(0, Math.round(1000 * (audio.currentTime - created)));
+            const packet = new DataView(new ArrayBuffer(649));
+            packet.setUint8(0, 65);
+            packet.setBigUint64(1, BigInt(time));
+            new Uint8Array(packet.buffer, 9).set(new Uint8Array(pcm));
+            active.samples.push({time, packet});
+            drain(active);
+          };
+          active.source = audio.createMediaStreamSource(stream);
+          active.source.connect(node);
+          show('Listening · Moonshine Tiny');
+        };
+      } catch { failure(); }
     }
 
-    talkBtn.onclick = toggleLive;
+    function statusMessage(message) {
+        if (message.type === 'cook_status') {
+          acting = !!message.data.running;
+          update();
+          if (!acting) show(message.data.summary);
+        } else if (message.type === 'repl_start') show(message.data.explanation, true);
+        else if (message.type === 'transcript' && message.data.role === 'assistant') show(message.data.text);
+    }
 
-    muteBtn.onclick = () => {
-      micMuted = !micMuted;
-      if (audioStream) audioStream.getAudioTracks().forEach((t) => (t.enabled = !micMuted));
-      muteBtn.textContent = micMuted ? "Unmute" : "Mute";
-      muteBtn.classList.toggle("muted", micMuted);
-      updateStatus();
+    talk.onclick = start;
+    camera.onclick = connectCamera;
+    mute.onclick = () => {
+      if (!session?.id || session.socket.readyState !== WebSocket.OPEN) return;
+      session.muted = !session.muted;
+      session.samples.length = 0;
+      session.jpeg = null;
+      session.refresh = true;
+      session.stream.getAudioTracks()[0].enabled = !session.muted;
+      session.node.port.postMessage('reset');
+      session.socket.send(session.muted ? 'mute' : 'resume');
+      update();
     };
-
-    parkBtn.onclick = async () => {
-      showCaption("Parking arm...", true);
-      try {
-        const response = await fetch("/api/stop", { method: "POST" });
-        if (!response.ok || !(await response.json()).ok) throw new Error();
-        isActing = false;
-        updateStatus();
-        showCaption("Parked safely");
-      } catch {
-        showCaption("Park not confirmed. Check the arm.");
+    park.onclick = () => {
+      show('Parking…', true);
+      if (session?.socket?.readyState === WebSocket.OPEN && session.id) {
+        session.samples.length = 0;
+        session.socket.send('park');
       }
+      stop(session?.id);
     };
-
-    switchCamBtn.onclick = async () => {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      cameras = devices.filter((d) => d.kind === "videoinput");
-      if (cameras.length < 2) return;
-      activeCamIdx = (activeCamIdx + 1) % cameras.length;
-      await openVideoDevice(cameras[activeCamIdx].deviceId);
-    };
-
-    connectUIWS();
-    initMedia().catch(() => {
-      showCaption("Click Start Talking to enable camera & mic", true);
-    });
+    addEventListener('pagehide', () => end(session));
+    connectCamera();
   </script>
 </body>
 </html>

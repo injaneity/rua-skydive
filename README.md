@@ -2,21 +2,24 @@
 
 Full-screen wrist-camera web UI for talking directly to an **SO-101 6-DOF robot arm** (Feetech STS3215 servos over USB serial + `SHUNCCM` UVC wrist camera):
 
-- **Voice + Vision frontend:** OpenAI **GPT-Live-1.2** over browser WebRTC (H.264 wrist camera + echo-cancelled full-duplex mic/speaker) with sideband WebSocket (`/v1/live/sessions/{id}/attach`).
-- **Code Mode backend:** `gpt-6.2-sol` uses `ultrafast`, low reasoning effort and `store: false` over a persistent Responses WebSocket with HTTP fallback. Only an explicit `needs_step` continues a successful cell. A transport retry resends model input, not a robot command.
-- **Direct hardware controller:** `robot_controller.py` talks to the SO-101 Feetech bus (`/dev/cu.usbmodem*` at 1 Mbps) with EEPROM joint-limit clamping and voltage monitoring. New speech cancels pending work. Stop, cancel, freeze and park signal cancellation without waiting for the model. Physical parking takes time and ends with torque readback.
+- **Voice + vision:** `/ws/media` carries 16 kHz PCM and change-gated wrist JPEGs during the session. Moonshine Tiny Streaming EN transcribes on the Mac. The UI shows live subtitles separately from action feedback. Microphone audio stays local; text, telemetry and selected wrist frames go to OpenAI.
+- **Code Mode:** `gpt-6.2-astra` uses `ultrafast`, low reasoning effort and `store: false` over a persistent Responses WebSocket with HTTP fallback. The first tool call is required. A transport retry resends model input, not a robot command.
+- **Hardware:** `robot_controller.py` talks to the Feetech bus (`/dev/cu.usbmodem*` at 1 Mbps) with joint limits and voltage monitoring. Recognized stop, cancel, freeze and park signal cancellation without waiting for the coder. Physical parking takes time and ends with torque readback.
 
 ## Quick Start
 
 Requires Python 3.11+, `uv`, Node.js 22+, and `OPENAI_API_KEY` or `OPENAI_API_KEY_FILE` pointing to a local key file:
 
 ```bash
+uv run python moonshine_voice_input.py
 uv run python live_robot_server.py
 ```
 
+The first command downloads and verifies the pinned model under `~/.cache/so101` (override with `SO101_MODEL_CACHE`). The server verifies the cached files before accepting connections. No speech model download runs during a session.
+
 Open **http://127.0.0.1:8787** (override with `LIVE_ROBOT_PORT`), allow camera and mic access, and click **Start Talking**. Reload the page after restarting the server. Keep the server on loopback and restrict access to trusted local clients: the REPL executes code with access to a physical arm.
 
-To check telemetry without enabling motion, use the read-only guard. It accepts only `return await robot.state();`. The response includes measured `llm_ms`, `repl_ms`, and `total_ms`.
+End the voice session before using `/api/cook` or `/api/repl`. To check telemetry without enabling motion, use the read-only guard. It accepts only `return await robot.state();`. The response includes measured `llm_ms`, `repl_ms`, and `total_ms`.
 
 ```bash
 curl -fsS http://127.0.0.1:8787/api/cook -H 'Content-Type: application/json' \
@@ -25,7 +28,7 @@ curl -fsS http://127.0.0.1:8787/api/cook -H 'Content-Type: application/json' \
 
 ## Motion safety
 
-Start with the arm supported in its resting pose. Set `SO101_PORT` if more than one USB serial device is attached. Leave clearance for automatic return to rest. New speech revokes the current cell. `POST /api/stop`, `robot.park()`, session loss, loss of the last UI socket, shutdown or 60 powered idle seconds request parking. STOP does not wait for model inference or JS. It cannot recall a packet already sent or stop inertia.
+Start with the arm supported in its resting pose. Set `SO101_PORT` if more than one USB serial device is attached. Leave clearance for automatic return to rest. A recognized correction can interrupt work; noise alone does not. Speech can be misheard, including stop words. Use **Park** or `POST /api/stop` rather than relying on voice. Session loss, shutdown and 60 powered idle seconds also request parking. STOP does not wait for model inference or JS. It cannot recall a packet already sent or stop inertia. A wrist image is not a collision sensor.
 
 Parking blocks new work until the shoulder is below 1400 ticks and all six torque registers read zero. Low voltage, inconsistent torque or a bus error triggers best-effort disable on every servo and inhibits motion. A failed readback is **not** proof of power off. Secure the arm, check power and the bus, then retry STOP. This is not a hardware emergency stop.
 
@@ -37,7 +40,8 @@ The server saves transcripts, model requests and replies, JS results, joint read
 
 ## Files
 
-- `live_robot_server.py` — aiohttp WebRTC/sideband server + GPT-Live-1.2 → GPT-6.2-Sol Ultrafast Code Mode bridge
+- `live_robot_server.py` — aiohttp server and Astra Code Mode bridge
+- `moonshine_voice_input.py`, `audio-worklet.js` — local speech recognition, media transport and voice interruption
 - `js_repl.mjs` — persistent Node.js VM REPL exposing the async `robot.*` API
 - `run_log.py` — local event journal and wrist-frame selection
 - `robot_controller.py` — thread-safe SO-101 Feetech STS3215 serial controller with hardware safety & auto-park
