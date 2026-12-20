@@ -37,6 +37,7 @@
     footer { bottom:24px; left:50%; transform:translateX(-50%); width:max-content; max-width:calc(100% - 48px);
       flex-wrap:wrap; justify-content:center; gap:7px 14px; font-size:11px; color:var(--rex-muted) }
     span { white-space:nowrap }
+    .jdot { display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:4px; vertical-align:middle }
     kbd { display:inline-block; font-weight:500; font-size:10px; font-family:inherit; line-height:16px; color:var(--rex-ink);
       padding:0 4px; border:1px solid var(--rex-active); background:#ffffff08; border-radius:4px; margin-right:3px }
     @media (max-width:760px) {
@@ -58,9 +59,11 @@
   </main>
   <div id="status" role="status">Connecting</div>
   <footer aria-label="Key guide">
-    <span><kbd>W S</kbd> Arm reach</span><span><kbd>A D</kbd> Shoulder turn</span>
-    <span><kbd>Q E</kbd> Elbow down / up</span><span><kbd>↑ ↓</kbd> Wrist nod</span>
-    <span><kbd>← →</kbd> Wrist roll</span><span><kbd>Z X</kbd> Claw close / open</span>
+    <span><kbd>W S</kbd> Arm reach</span>
+    <span><i class="jdot" style="background:#f59e0b"></i><kbd>A D</kbd> Shoulder</span>
+    <span><i class="jdot" style="background:#38bdf8"></i><kbd>Q E</kbd> Elbow</span>
+    <span><i class="jdot" style="background:#a78bfa"></i><kbd>↑ ↓</kbd><kbd>← →</kbd> Wrist</span>
+    <span><i class="jdot" style="background:#34d399"></i><kbd>Z X</kbd> Claw</span>
     <span><kbd>M</kbd> Switch view</span><span><kbd>U</kbd> Elevate</span>
     <span><kbd>R</kbd> Ready</span><span><kbd>P</kbd><kbd>Esc</kbd> Park</span>
   </footer>

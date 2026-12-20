@@ -5,13 +5,13 @@ const up = vector(0, 0, 1);
 const clamp = Three.MathUtils.clamp;
 const solid = (color, roughness = 0.45, metalness = 0.1) => new Three.MeshStandardMaterial({color, roughness, metalness});
 
-// High-contrast arm materials so every link & joint pops unmistakably against the studio floor
+// Clean high-contrast arm materials: crisp light links, dark servos, distinct emerald claw tips
 const plastic = solid(0xf1f3f7, 0.42, 0.06);
 const motor = solid(0x282d37, 0.46, 0.18);
 const bracket = solid(0xd4d8e0, 0.36, 0.24);
-const rubber = solid(0x34d399, 0.48, 0.08); // bright emerald jaw tips for instant claw visibility
+const rubber = solid(0x34d399, 0.45, 0.08);
 const alloy = solid(0xdce2ec, 0.26, 0.8);
-const brass = solid(0xf59e0b, 0.32, 0.55);
+const brass = solid(0xf59e0b, 0.34, 0.55);
 for (const material of [plastic, motor, bracket]) material.flatShading = true;
 
 function part(group, geometry, material, position = [0, 0, 0]) {
@@ -52,39 +52,12 @@ function texture(width, height, draw) {
   return map;
 }
 
-function makeBadge(text, accent) {
-  const map = texture(320, 72, ctx => {
-    ctx.clearRect(0, 0, 320, 72);
-    ctx.fillStyle = 'rgba(15, 18, 24, 0.88)';
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.roundRect(6, 6, 308, 60, 14);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = accent;
-    ctx.beginPath();
-    ctx.arc(28, 36, 8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#f8fafc';
-    ctx.font = '700 26px Inter, -apple-system, sans-serif';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, 48, 37);
-  });
-  const sprite = new Three.Sprite(new Three.SpriteMaterial({
-    map, transparent: true, depthTest: false, depthWrite: false,
-  }));
-  sprite.scale.set(108, 24.3, 1);
-  sprite.renderOrder = 10;
-  return sprite;
-}
-
-function makeJointRing(radius, hex) {
+function makeJointCollar(radius, hex) {
   const ring = new Three.Mesh(
-    new Three.TorusGeometry(radius, 3.2, 16, 48),
-    new Three.MeshBasicMaterial({color: hex, transparent: true, opacity: 0.95, depthTest: false}),
+    new Three.TorusGeometry(radius, 2.8, 16, 48),
+    new Three.MeshStandardMaterial({color: hex, emissive: hex, emissiveIntensity: 0.35, roughness: 0.35, metalness: 0.2}),
   );
-  ring.renderOrder = 6;
+  ring.castShadow = false;
   return ring;
 }
 
@@ -110,7 +83,6 @@ function hand(wrist) {
     }
     box(finger,[12,24,8],[22,0,-59],brass);
   }
-  // Wrist camera module
   const board = new Three.Group();
   board.position.set(2.711747, 71.420501, 2.218447);
   board.rotation.set(2.705260341, 0.000000307, 0, 'ZYX');
@@ -123,10 +95,10 @@ function hand(wrist) {
   disk(board, 8.5, 2, [0,0,14.5], brass);
   disk(board, 7, 2, [0,0,15], solid(0x38bdf8, 0.2, 0.5));
 
-  // Clear forward aim beam extending straight out of the claw (-Z in wrist frame)
-  const aimGeo = new Three.BufferGeometry().setFromPoints([vector(0, 0, -106), vector(0, 0, -235)]);
+  // Subtle forward aim beam showing exact claw pointing direction
+  const aimGeo = new Three.BufferGeometry().setFromPoints([vector(0, 0, -106), vector(0, 0, -210)]);
   const aimLine = new Three.Line(aimGeo, new Three.LineDashedMaterial({
-    color: 0x34d399, dashSize: 7, gapSize: 5, transparent: true, opacity: 0.9,
+    color: 0x34d399, dashSize: 7, gapSize: 5, transparent: true, opacity: 0.75,
   }));
   aimLine.computeLineDistances();
   wrist.add(aimLine);
@@ -158,15 +130,13 @@ function studio(group) {
     gradient.addColorStop(1, '#161920');
     ctx.fillStyle = gradient;
     ctx.fillRect(0, 0, 2048, 2048);
-    // Crisp 50mm grid with emphasized 100mm major lines
     for (let i = 24; i < 2048; i += 50) {
       const major = ((i - 24) % 100) === 0;
       ctx.fillStyle = major ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.07)';
       ctx.fillRect(i, 0, major ? 2 : 1, 2048);
       ctx.fillRect(0, i, 2048, major ? 2 : 1);
     }
-    // Reach circle guide around robot base
-    ctx.strokeStyle = 'rgba(230, 195, 132, 0.25)';
+    ctx.strokeStyle = 'rgba(230, 195, 132, 0.22)';
     ctx.lineWidth = 3;
     ctx.beginPath();
     ctx.arc(1024, 1024, 340, 0, Math.PI * 2);
@@ -176,7 +146,7 @@ function studio(group) {
     new Three.MeshStandardMaterial({map, roughness: 0.9, metalness: 0.05}));
   floor.castShadow = false;
 
-  // High-contrast floor direction labels showing WASD directly on the workspace floor
+  // Crisp WASD direction markers flat on the floor (never blocking the arm)
   const labels = [
     ['FRONT · W', 395, 0, '#e6c384'],
     ['BACK · S', -195, 0, '#94a3b8'],
@@ -185,7 +155,7 @@ function studio(group) {
   ];
   for (const [text, along, across, color] of labels) {
     const labelMap = texture(512, 96, ctx => {
-      ctx.fillStyle = 'rgba(15, 18, 24, 0.72)';
+      ctx.fillStyle = 'rgba(15, 18, 24, 0.65)';
       ctx.beginPath();
       ctx.roundRect(12, 10, 488, 76, 16);
       ctx.fill();
@@ -201,60 +171,43 @@ function studio(group) {
   }
 }
 
-function jointAnnotations(group) {
-  // Distinct color-coded rings + floating 3D badges for Shoulder, Elbow, Wrist, and Claw
-  const shoulderRing = makeJointRing(32, 0xf59e0b);
-  const elbowRing = makeJointRing(28, 0x38bdf8);
-  const wristRing = makeJointRing(24, 0xa78bfa);
+function jointHighlights(group) {
+  // Depth-tested color-coded collars directly on Shoulder (amber), Elbow (sky), Wrist (violet) — zero floating boxes
+  const shoulderRing = makeJointCollar(30, 0xf59e0b);
+  const elbowRing = makeJointCollar(26, 0x38bdf8);
+  const wristRing = makeJointCollar(22, 0xa78bfa);
 
-  const shoulderLabel = makeBadge('SHOULDER · A/D', '#f59e0b');
-  const elbowLabel = makeBadge('ELBOW · Q/E', '#38bdf8');
-  const wristLabel = makeBadge('WRIST · ↑↓ ←→', '#a78bfa');
-  const clawLabel = makeBadge('CLAW · Z/X', '#34d399');
-
-  // Glowing claw TCP orb + vertical drop-line to bright floor target crosshair
+  // Clean TCP sphere + vertical drop-line to floor crosshair
   const orb = new Three.Mesh(
-    new Three.SphereGeometry(9, 28, 18),
-    new Three.MeshBasicMaterial({color: 0x34d399, depthTest: false, transparent: true, opacity: 0.95}),
+    new Three.SphereGeometry(7.5, 24, 16),
+    new Three.MeshStandardMaterial({color: 0x34d399, emissive: 0x34d399, emissiveIntensity: 0.55, roughness: 0.25}),
   );
-  orb.renderOrder = 8;
 
   const foot = new Three.Mesh(
-    new Three.RingGeometry(12, 16, 48),
-    new Three.MeshBasicMaterial({color: 0x34d399, transparent: true, opacity: 0.9}),
+    new Three.RingGeometry(11, 14.5, 48),
+    new Three.MeshBasicMaterial({color: 0x34d399, transparent: true, opacity: 0.85}),
   );
   const line = new Three.Line(
     new Three.BufferGeometry().setFromPoints([vector(), up]),
-    new Three.LineDashedMaterial({color: 0x34d399, dashSize: 6, gapSize: 4, transparent: true, opacity: 0.9}),
+    new Three.LineDashedMaterial({color: 0x34d399, dashSize: 6, gapSize: 4, transparent: true, opacity: 0.85}),
   );
   line.frustumCulled = false;
 
-  group.add(
-    shoulderRing, elbowRing, wristRing,
-    shoulderLabel, elbowLabel, wristLabel, clawLabel,
-    orb, foot, line,
-  );
+  group.add(shoulderRing, elbowRing, wristRing, orb, foot, line);
 
-  const pShoulder = vector(), pElbow = vector(), pWrist = vector();
   const zAxis = vector(), qAlign = new Three.Quaternion();
 
-  function placeRing(ring, frameArr, outPos) {
-    outPos.set(frameArr[3], frameArr[7], frameArr[11]);
-    ring.position.copy(outPos);
+  function placeRing(ring, frameArr) {
+    ring.position.set(frameArr[3], frameArr[7], frameArr[11]);
     zAxis.set(frameArr[2], frameArr[6], frameArr[10]).normalize();
     qAlign.setFromUnitVectors(up, zAxis);
     ring.quaternion.copy(qAlign);
   }
 
   function update(frames, tcp) {
-    placeRing(shoulderRing, frames[1], pShoulder);
-    placeRing(elbowRing, frames[2], pElbow);
-    placeRing(wristRing, frames[3], pWrist);
-
-    shoulderLabel.position.set(pShoulder.x - 45, pShoulder.y - 68, pShoulder.z + 18);
-    elbowLabel.position.set(pElbow.x - 10, pElbow.y + 72, pElbow.z + 28);
-    wristLabel.position.set(pWrist.x + 15, pWrist.y - 72, pWrist.z + 32);
-    clawLabel.position.set(tcp.x + 18, tcp.y + 62, tcp.z + 26);
+    placeRing(shoulderRing, frames[1]);
+    placeRing(elbowRing, frames[2]);
+    placeRing(wristRing, frames[3]);
 
     orb.position.copy(tcp);
     foot.position.set(tcp.x, tcp.y, 0.8);
@@ -285,11 +238,10 @@ export async function createScene(canvas) {
   scene.add(set);
 
   const {jaw} = hand(links[5]);
-  const annotations = jointAnnotations(set);
+  const highlights = jointHighlights(set);
   await buildArm(links);
   studio(set);
 
-  // High-contrast 3-point studio lighting so the arm silhouette pops cleanly
   const key = new Three.DirectionalLight(0xfff6ea, 2.5);
   key.position.set(320, -320, 740);
   key.target.position.set(160, 0, 60);
@@ -342,7 +294,7 @@ export async function createScene(canvas) {
     aperture = clamp((state.ticks[5] - 1361) / (2734 - 1361), 0, 1);
     jaw.rotation.y = -1.5 * aperture;
     tcp.fromArray(state.tcp);
-    annotations.update(state.frames, tcp);
+    highlights.update(state.frames, tcp);
   }
 
   function render() {
@@ -364,7 +316,7 @@ export async function createScene(canvas) {
 
   function beginDrag(event) {
     const pointerRay = pointer(event);
-    if (event.button !== 0 || (!pointerRay.intersectObjects([robot, annotations.orb]).length && pointerRay.ray.distanceToPoint(tcp) > 18)) return null;
+    if (event.button !== 0 || (!pointerRay.intersectObjects([robot, highlights.orb]).length && pointerRay.ray.distanceToPoint(tcp) > 18)) return null;
     const direction = camera.getWorldDirection(vector());
     const plane = new Three.Plane().setFromNormalAndCoplanarPoint(direction, tcp);
     const start = pointerRay.ray.intersectPlane(plane, vector());

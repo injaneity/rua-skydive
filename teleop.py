@@ -119,7 +119,7 @@ class Teleop:
         self.next_probe = now + 0.75
 
     async def publish(self, phase):
-        ticks = self.sample['ticks'] if self.connected else list(self.motion.target.values())
+        ticks = list(self.motion.target.values()) if (self.powered or not self.connected) else self.sample['ticks']
         tcp, frames = chain(ticks)
         await asyncio.wait_for(self.socket.send_json({
             'epoch': self.epoch, 'phase': phase, 'reset': self.reset_count, 'ticks': ticks,
