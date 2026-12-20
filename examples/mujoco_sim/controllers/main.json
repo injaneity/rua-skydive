@@ -1,0 +1,11 @@
+{
+  "controller": "main",
+  "revision": 1,
+  "provisioning": {
+    "deployment": {"mode": "simulator"},
+    "arms": {
+      "arm": {"source": "profile", "profile": "single.toml", "profile_arm": "arm"}
+    },
+    "media_address": "127.0.0.1:18781"
+  }
+}
