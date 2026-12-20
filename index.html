@@ -470,7 +470,7 @@
           };
           active.source = audio.createMediaStreamSource(stream);
           active.source.connect(node);
-          show('Listening · Moonshine Tiny');
+          show(`Listening · ${message.voice_model || 'Local ASR'}`);
         };
       } catch { failure(); }
     }

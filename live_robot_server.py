@@ -316,7 +316,7 @@ class LiveRobotApp:
         self.active_cook_task: asyncio.Task | None = None
         self.last_cook_result: dict[str, Any] | None = None
 
-    def start_run(self, session_id, voice_model="moonshine-tiny", **meta):
+    def start_run(self, session_id, voice_model=None, **meta):
         self.end_run("session_replaced")
         self.transcript.clear()
         self.run = RunLog(session_id)
@@ -817,7 +817,7 @@ async def create_app() -> web.Application:
 
 def main() -> None:
     print(
-        f"Starting SO-101 Moonshine Tiny Code Mode server on http://127.0.0.1:{PORT} "
+        f"Starting SO-101 Code Mode server on http://127.0.0.1:{PORT} "
         f"(coder={CODER_MODEL}, tier={CODER_SERVICE_TIER}, reasoning={CODER_REASONING_EFFORT})",
         flush=True,
     )

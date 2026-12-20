@@ -42,6 +42,7 @@ def model_path():
 
 def command(text):
     words = ' '.join(re.findall("[a-z0-9']+", text.lower()))
+    words = words.removesuffix(' or not')
     if not words or STOP.search(words) or re.search(r"\b(?:not|no|instead of|before you|unless|should|would it|if|maybe|cannot|can't|cant|won't|wouldn't|shouldn't)\b", words):
         return False
     if re.search(r'\b(?:open|close)\b', words) and not re.search(r'\b(?:gripper|hand|claw|fingers|it)\b', words):
@@ -53,6 +54,9 @@ def command(text):
 
 
 class Recognizer:
+    name = 'moonshine-tiny'
+    label = 'Moonshine Tiny'
+
     def __init__(self):
         self.model = Transcriber(model_path(), ModelArch.TINY_STREAMING, update_interval=.5)
         self.stream = None
@@ -119,7 +123,7 @@ class Recognizer:
 class VoiceInput:
     def __init__(self, controller):
         self.ctrl = controller
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='moonshine')
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='asr')
         self.engine = None
         self.socket = None
         self.generation = 0
@@ -162,7 +166,15 @@ class VoiceInput:
         return await asyncio.get_running_loop().run_in_executor(self.executor, function, *args)
 
     async def start(self):
-        self.engine = await self.work(Recognizer)
+        backend = os.environ.get('ASR_BACKEND', 'cohere')
+        if backend == 'cohere':
+            from cohere_nano_sg import CohereNanoSG
+            self.engine = await self.work(CohereNanoSG)
+        elif backend == 'moonshine':
+            self.engine = await self.work(Recognizer)
+        else:
+            raise ValueError('ASR_BACKEND must be cohere or moonshine')
+        print('ASR ready:', self.engine.name, flush=True)
 
     async def close(self):
         self.generation += 1
@@ -181,7 +193,7 @@ class VoiceInput:
             raise web.HTTPConflict(text='Voice session unavailable')
         socket = self.socket = web.WebSocketResponse(max_msg_size=256*1024, heartbeat=8, compress=False)
         self.drained.clear()
-        session = 'tiny-' + secrets.token_hex(12)
+        session = 'voice-' + secrets.token_hex(12)
         queue = asyncio.Queue(maxsize=10)
         frames = asyncio.Queue(maxsize=1)
         tasks = []
@@ -195,9 +207,9 @@ class VoiceInput:
             if ctrl._closing or ctrl._blocked() or ctrl._busy():
                 return socket
             ctrl.active_session_id = session
-            ctrl.start_run(session, voice_model='moonshine-tiny')
+            ctrl.start_run(session, voice_model=self.engine.name)
             ctrl.ui_clients.add(socket)
-            await socket.send_json({'type': 'ready', 'session_id': session})
+            await socket.send_json({'type': 'ready', 'session_id': session, 'voice_model': self.engine.label})
             tasks = [asyncio.create_task(self.consume(socket, queue, session)),
                      asyncio.create_task(self.video(frames, session))]
             def failed(task):

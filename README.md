@@ -2,7 +2,7 @@
 
 Full-screen wrist-camera web UI for talking directly to an **SO-101 6-DOF robot arm** (Feetech STS3215 servos over USB serial + `SHUNCCM` UVC wrist camera):
 
-- **Voice + vision:** `/ws/media` carries 16 kHz PCM and change-gated wrist JPEGs during the session. Moonshine Tiny Streaming EN transcribes on the Mac. The UI shows live subtitles separately from action feedback. Microphone audio stays local; text, telemetry and selected wrist frames go to OpenAI.
+- **Voice + vision:** `/ws/media` carries 16 kHz PCM and change-gated wrist JPEGs during the session. `injaneity/cohere-transcribe-2.0-nano-sg` runs on Apple Silicon via MLX. Live subtitles update from partial decodes, then finalize after 220 ms of quiet plus inference. Microphone audio stays local; text, telemetry and selected wrist frames go to OpenAI.
 - **Code Mode:** `gpt-6.2-astra` uses `ultrafast`, low reasoning effort and `store: false` over a persistent Responses WebSocket with HTTP fallback. The first tool call is required. A transport retry resends model input, not a robot command.
 - **Hardware:** `robot_controller.py` talks to the Feetech bus (`/dev/cu.usbmodem*` at 1 Mbps) with joint limits and voltage monitoring. Recognized stop, cancel, freeze and park signal cancellation without waiting for the coder. Physical parking takes time and ends with torque readback.
 
@@ -11,11 +11,11 @@ Full-screen wrist-camera web UI for talking directly to an **SO-101 6-DOF robot 
 Requires Python 3.11+, `uv`, Node.js 22+, and `OPENAI_API_KEY` or `OPENAI_API_KEY_FILE` pointing to a local key file:
 
 ```bash
-uv run python moonshine_voice_input.py
+uv run python cohere_nano_sg.py
 uv run python live_robot_server.py
 ```
 
-The first command downloads and verifies the pinned model under `~/.cache/so101` (override with `SO101_MODEL_CACHE`). The server verifies the cached files before accepting connections. No speech model download runs during a session.
+The first command downloads and verifies the pinned model under `~/.cache/so101` (override with `SO101_MODEL_CACHE`). The server verifies and warms the model before accepting connections. The default `ASR_BACKEND=cohere` uses greedy decoding with a 48-token cap. For Moonshine Tiny Streaming EN, run `uv run python moonshine_voice_input.py` instead of the first command and set `ASR_BACKEND=moonshine` before starting the server. Never start two servers on one arm.
 
 Open **http://127.0.0.1:8787** (override with `LIVE_ROBOT_PORT`), allow camera and mic access, and click **Start Talking**. Reload the page after restarting the server. Keep the server on loopback and restrict access to trusted local clients: the REPL executes code with access to a physical arm.
 
@@ -41,7 +41,8 @@ The server saves transcripts, model requests and replies, JS results, joint read
 ## Files
 
 - `live_robot_server.py` — aiohttp server and Astra Code Mode bridge
-- `moonshine_voice_input.py`, `audio-worklet.js` — local speech recognition, media transport and voice interruption
+- `cohere_nano_sg.py` — pinned Cohere Nano SG weights, partial and final recognition
+- `moonshine_voice_input.py`, `audio-worklet.js` — media transport, interruption and optional Moonshine recognition
 - `js_repl.mjs` — persistent Node.js VM REPL exposing the async `robot.*` API
 - `run_log.py` — local event journal and wrist-frame selection
 - `robot_controller.py` — thread-safe SO-101 Feetech STS3215 serial controller with hardware safety & auto-park
