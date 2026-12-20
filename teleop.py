@@ -34,7 +34,7 @@ class Teleop:
 
     def clear_input(self):
         self.keys = set()
-        self.tap = set()
+        self.tap_until = {}
         self.drag = None
         self.reset = False
         self.elevate = False
@@ -69,18 +69,27 @@ class Teleop:
             raise ValueError('Invalid drag target')
         if grip is not None and not (type(grip) in (int, float) and 0 <= grip <= 1):
             raise ValueError('Invalid jaw target')
-        self.tap.update(set(keys) - self.keys)
+        now = time.monotonic()
+        for added in set(keys) - self.keys:
+            self.tap_until[added] = now + 0.12
         self.keys, self.drag = set(keys), drag
         self.reset |= message.get('reset') is True
         self.elevate |= message.get('elevate') is True
         if grip is not None:
             self.grip = grip
-        self.last_contact = time.monotonic()
+        self.last_contact = now
         if self.moving():
             self.last_input = self.last_contact
 
+    def active_keys(self, now=None):
+        now = time.monotonic() if now is None else now
+        expired = [k for k, deadline in self.tap_until.items() if now >= deadline]
+        for k in expired:
+            del self.tap_until[k]
+        return self.keys | set(self.tap_until)
+
     def moving(self):
-        return bool(self.keys or self.tap or self.drag is not None or self.reset or self.elevate or self.grip is not None)
+        return bool(self.active_keys() or self.drag is not None or self.reset or self.elevate or self.grip is not None)
 
     async def read(self, target=None, wake=False, *, speed=1800, acc=60, margin=40):
         now = time.monotonic()
@@ -177,8 +186,7 @@ class Teleop:
             self.motion.grip = self.motion.low[5] + self.grip * (self.motion.high[5] - self.motion.low[5])
             self.grip = None
         ramping = bool(self.motion.path)
-        self.motion.step(self.keys | self.tap, self.drag)
-        self.tap.clear()
+        self.motion.step(self.active_keys(now), self.drag)
         if self.powered:
             await self.read(
                 self.motion.target,

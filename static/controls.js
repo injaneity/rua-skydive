@@ -1,23 +1,56 @@
 import {createScene} from './scene.js';
 
 const canvas = document.querySelector('#arm');
-const laptopVideo = document.querySelector('#laptopVideo');
-const wristVideo = document.querySelector('#wristVideo');
+const video = document.querySelector('#laptopVideo');
 const status = document.querySelector('#status');
-const motionKeys = new Set(['KeyW','KeyA','KeyS','KeyD','KeyQ','KeyE','KeyZ','KeyX',
-  'ArrowUp','ArrowDown','ArrowLeft','ArrowRight']);
+const motionKeys = new Set([
+  'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'KeyZ', 'KeyX',
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+]);
 const keys = new Set();
 let scene, socket, state, gesture, drag, grip, reconnect, cameraBusy = false, leaving = false;
+let cameraOnly = false;
 
 function show(phase, message) {
   if (status.textContent !== message) status.textContent = message;
   if (status.dataset.phase !== phase) status.dataset.phase = phase;
 }
 
+const aperture = () => Math.max(0, Math.min(1, ((state?.ticks?.[5] ?? 1850) - 1401) / (2694 - 1401)));
+
+function renderStatus() {
+  if (!state) return;
+  if (state.phase === 'fault') {
+    show('fault', 'Stopped · Press P to reset and reconnect');
+    return;
+  }
+  const modeTag = cameraOnly ? 'Camera view' : 'Follow-me view';
+  const clawPct = Math.round(aperture() * 100);
+  const labels = {
+    live: `${modeTag} · ${(state.write_ms ?? 0).toFixed(1)} ms · ${state.voltage?.toFixed(1)} V · Claw ${clawPct}%`,
+    parked: `${modeTag} · Parked · Press U to elevate`,
+    support: `${modeTag} · Torque off · Support arm at rest`,
+    sim: `${modeTag} · Sim only · Arm unplugged`,
+    lifting: `${modeTag} · Elevating smoothly`,
+    parking: `${modeTag} · Parking smoothly`,
+  };
+  show(state.phase, labels[state.phase] || state.phase);
+}
+
+function toggleView() {
+  cameraOnly = !cameraOnly;
+  document.body.classList.toggle('camera-only', cameraOnly);
+  if (cameraOnly && drag) {
+    gesture = drag = null;
+    send();
+  }
+  renderStatus();
+}
+
 function send(extra = {}) {
   if (socket?.readyState !== WebSocket.OPEN || !state || state.phase === 'fault') return;
   if (!extra.park && socket.bufferedAmount > 1024) return;
-  socket.send(JSON.stringify({epoch:state.epoch, keys:[...keys], drag, ...extra}));
+  socket.send(JSON.stringify({epoch: state.epoch, keys: [...keys], drag, ...extra}));
 }
 
 function release() {
@@ -27,7 +60,7 @@ function release() {
 
 function park() {
   release();
-  send({park:true});
+  send({park: true});
 }
 
 function connect() {
@@ -37,17 +70,8 @@ function connect() {
     const next = JSON.parse(event.data);
     if (state?.epoch !== next.epoch || next.phase === 'parking') release();
     state = next;
-    if (state.phase === 'fault') {
-      show('fault', 'Stopped · Check arm and power');
-      return;
-    }
-    scene.pose(state);
-    const labels = {
-      live:`Live · ${(state.write_ms ?? 0).toFixed(1)} ms · ${state.voltage?.toFixed(1)} V`,
-      parked:'Parked · Press U to elevate, or WASD / drag', support:'Torque off · Support arm at rest',
-      sim:'Sim only · Arm unplugged', lifting:'Elevating smoothly', parking:'Parking',
-    };
-    show(state.phase, labels[state.phase]);
+    if (state.phase !== 'fault') scene?.pose(state);
+    renderStatus();
   };
   socket.onclose = () => {
     release();
@@ -58,19 +82,23 @@ function connect() {
     }
     show('offline', 'Arm unavailable · Reconnecting');
     state = null;
-    reconnect = setTimeout(connect,2000);
+    reconnect = setTimeout(connect, 2000);
   };
 }
 
 function key(event) {
   const {code} = event;
-  if (!motionKeys.has(code) && !['KeyU','KeyR','KeyP','Escape','Space'].includes(code)) return;
+  if (!motionKeys.has(code) && !['KeyM', 'KeyU', 'KeyR', 'KeyP', 'Escape', 'Space'].includes(code)) return;
   const pressed = event.type === 'keydown';
   if (pressed && (event.metaKey || event.ctrlKey || event.altKey || document.hidden)) return;
   event.preventDefault();
   if (event.repeat) return;
-  if (pressed && state?.phase === 'fault' && ['KeyP','Escape'].includes(code)) {
-    fetch('/api/stop', {method:'POST'}).finally(() => {
+  if (pressed && code === 'KeyM') {
+    toggleView();
+    return;
+  }
+  if (pressed && state?.phase === 'fault' && ['KeyP', 'Escape'].includes(code)) {
+    fetch('/api/stop', {method: 'POST'}).finally(() => {
       state = null;
       clearTimeout(reconnect);
       connect();
@@ -86,53 +114,29 @@ function key(event) {
   } else if (pressed) {
     if (code === 'KeyU') {
       release();
-      send({elevate:true});
+      send({elevate: true});
     } else if (code === 'KeyR') {
       release();
-      send({reset:true});
+      send({reset: true});
     } else if (code === 'Space') {
-      grip = (grip ?? aperture()) > .18 ? 0 : 1;
+      grip = (grip ?? aperture()) > 0.25 ? 0 : 1;
       send({grip});
-    } else park();
+    } else {
+      park();
+    }
   }
 }
 
-const aperture = () => ((state.ticks?.[5] ?? 1850)-1401)/(2694-1401);
 const isWrist = device => /shunccm|1bcf[:\s-]+2281/i.test(device.label);
 const isLaptop = device => !isWrist(device) && /facetime|built-in|macbook/i.test(device.label) && !/desk view/i.test(device.label);
 const cameraRank = device => isLaptop(device) ? 3 : (!isWrist(device) && !/desk view/i.test(device.label)) ? 2 : !isWrist(device) ? 1 : 0;
 const cameras = async () => (await navigator.mediaDevices.enumerateDevices()).filter(device => device.kind === 'videoinput');
-const stopVideo = el => el?.srcObject?.getTracks().forEach(track => track.stop());
-const stopAllCameras = () => { stopVideo(laptopVideo); stopVideo(wristVideo); };
+const stopCamera = () => video?.srcObject?.getTracks().forEach(track => track.stop());
 
-async function attachStream(el, device) {
-  if (!el || !device || leaving) return;
-  const current = el.srcObject?.getVideoTracks()[0];
-  if (current?.readyState === 'live' && current.getSettings().deviceId === device.deviceId) return;
-  let next;
-  try {
-    next = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {deviceId: {exact: device.deviceId}, width: {ideal: 640}, height: {ideal: 480}, frameRate: {ideal: 15, max: 15}},
-    });
-  } catch {
-    return;
-  }
-  if (leaving) { next.getTracks().forEach(track => track.stop()); return; }
-  stopVideo(el);
-  const track = next.getVideoTracks()[0];
-  track.onended = () => {
-    if (el.srcObject !== next) return;
-    el.srcObject = null;
-    connectCameras();
-  };
-  el.srcObject = next;
-  await el.play().catch(() => {});
-}
-
-async function connectCameras() {
+async function connectCamera(cycle = false) {
   if (!navigator.mediaDevices || cameraBusy || leaving) return;
   cameraBusy = true;
+  const current = video.srcObject?.getVideoTracks()[0];
   try {
     let devices = await cameras();
     if (!devices.some(device => device.label)) {
@@ -140,11 +144,35 @@ async function connectCameras() {
       try { devices = await cameras(); }
       finally { probe.getTracks().forEach(track => track.stop()); }
     }
-    const wristDevice = devices.find(isWrist) || null;
-    const laptopDevices = devices.filter(d => !isWrist(d)).sort((a, b) => cameraRank(b) - cameraRank(a));
-    const laptopDevice = laptopDevices[0] || null;
-    if (laptopDevice) await attachStream(laptopVideo, laptopDevice);
-    if (wristDevice) await attachStream(wristVideo, wristDevice);
+    devices.sort((a, b) => cameraRank(b) - cameraRank(a));
+    if (cycle && current) {
+      const idx = devices.findIndex(d => d.deviceId === current.getSettings().deviceId);
+      if (idx >= 0) devices.push(...devices.splice(0, idx + 1));
+    }
+    for (const device of devices) {
+      if (leaving) break;
+      if (current?.readyState === 'live' && device.deviceId === current.getSettings().deviceId) return;
+      let next;
+      try {
+        next = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {deviceId: {exact: device.deviceId}, width: {ideal: 1280}, height: {ideal: 720}, frameRate: {ideal: 30, max: 30}},
+        });
+      } catch {
+        continue;
+      }
+      if (leaving) { next.getTracks().forEach(track => track.stop()); return; }
+      stopCamera();
+      const track = next.getVideoTracks()[0];
+      track.onended = () => {
+        if (video.srcObject !== next) return;
+        video.srcObject = null;
+        connectCamera();
+      };
+      video.srcObject = next;
+      await video.play().catch(() => {});
+      return;
+    }
   } catch {
   } finally {
     cameraBusy = false;
@@ -152,40 +180,41 @@ async function connectCameras() {
 }
 
 function bind() {
-  window.addEventListener('keydown',key);
-  window.addEventListener('keyup',key);
+  window.addEventListener('keydown', key);
+  window.addEventListener('keyup', key);
   window.addEventListener('blur', () => { release(); send(); });
-  canvas.addEventListener('contextmenu',event => event.preventDefault());
-  canvas.addEventListener('pointerdown',event => {
-    if (!event.isPrimary || !state || ![0,2].includes(event.button)) return;
+  canvas.addEventListener('contextmenu', event => event.preventDefault());
+  canvas.addEventListener('pointerdown', event => {
+    if (cameraOnly || !event.isPrimary || !state || ![0, 2].includes(event.button)) return;
     canvas.setPointerCapture(event.pointerId);
-    gesture = {id:event.pointerId, move:scene.beginDrag(event), left:event.clientX, top:event.clientY};
+    gesture = {id: event.pointerId, move: scene.beginDrag(event), left: event.clientX, top: event.clientY};
   });
-  canvas.addEventListener('pointermove',event => {
+  canvas.addEventListener('pointermove', event => {
     if (gesture?.id !== event.pointerId) return;
     if (gesture.move) {
       drag = gesture.move(event);
       send();
     } else {
-      scene.orbit(event.clientX - gesture.left,event.clientY - gesture.top);
+      scene.orbit(event.clientX - gesture.left, event.clientY - gesture.top);
       gesture.left = event.clientX;
       gesture.top = event.clientY;
     }
   });
-  canvas.addEventListener('lostpointercapture',event => {
+  canvas.addEventListener('lostpointercapture', event => {
     if (gesture?.id !== event.pointerId) return;
     gesture = drag = null;
     send();
   });
-  canvas.addEventListener('wheel',event => {
-    if (!state || event.ctrlKey) return;
+  canvas.addEventListener('wheel', event => {
+    if (cameraOnly || !state || event.ctrlKey) return;
     event.preventDefault();
-    grip = Math.max(0,Math.min(1,(grip ?? aperture()) - Math.sign(event.deltaY) * .1));
+    grip = Math.max(0, Math.min(1, (grip ?? aperture()) - Math.sign(event.deltaY) * 0.1));
     send({grip});
-  },{passive:false});
-  navigator.mediaDevices?.addEventListener('devicechange', () => connectCameras());
-  setInterval(() => { if (!document.hidden) send(); },100);
-  document.addEventListener('visibilitychange',() => {
+  }, {passive: false});
+  video.addEventListener('click', () => connectCamera(true));
+  navigator.mediaDevices?.addEventListener('devicechange', () => connectCamera());
+  setInterval(() => { if (!document.hidden) send(); }, 100);
+  document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       if (state?.connected) park();
       else { release(); send(); }
@@ -194,14 +223,14 @@ function bind() {
       connect();
     }
   });
-  window.addEventListener('pagehide',() => {
+  window.addEventListener('pagehide', () => {
     leaving = true;
     clearTimeout(reconnect);
     park();
     socket?.close();
-    stopAllCameras();
+    stopCamera();
   });
-  window.addEventListener('pageshow',event => {
+  window.addEventListener('pageshow', event => {
     if (event.persisted) location.reload();
   });
 }
@@ -210,8 +239,8 @@ try {
   scene = await createScene(canvas);
   bind();
   connect();
-  connectCameras();
+  connectCamera();
 } catch (error) {
-  show('fault','3D unavailable · Check WebGL');
+  show('fault', '3D unavailable · Check WebGL');
   console.error(error);
 }

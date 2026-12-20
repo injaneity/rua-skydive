@@ -4,75 +4,66 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="dark">
-  <title>SO-101 · 3D Sim</title>
+  <title>SO-101 · Live Teleop</title>
   <link rel="icon" href="data:,">
   <style>
     :root {
       --edge:12px; --rex-workspace:#111113; --rex-tile:#18181b; --rex-radius-tile:10px;
       --rex-border:rgba(255,255,255,.07); --rex-active:rgba(255,255,255,.18);
       --rex-glass-soft:rgba(28,28,31,.82); --rex-radius-pill:8px;
-      --rex-ink:#f4f4f6; --rex-muted:rgba(255,255,255,.56); --rex-subtle:rgba(255,255,255,.38);
-      --rex-accent:#e6c384;
+      --rex-ink:#f4f4f6; --rex-muted:rgba(255,255,255,.56); --rex-accent:#e6c384;
       font: 12px Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       color:var(--rex-ink); background:var(--rex-workspace);
     }
     * { box-sizing:border-box }
     body { margin:0; overflow:hidden; user-select:none; overscroll-behavior:none }
-    main { height:100dvh; padding:var(--edge); display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); grid-template-rows:minmax(0,1.65fr) minmax(0,1fr); gap:var(--edge) }
+    main { height:100dvh; padding:var(--edge); display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--edge) }
+    body.camera-only main { grid-template-columns:1fr }
+    body.camera-only #simTile { display:none }
     section { position:relative; min-height:0; overflow:hidden; border:1px solid var(--rex-border);
       border-radius:var(--rex-radius-tile); background:var(--rex-tile) }
     section:active { border-color:var(--rex-active) }
-    #simTile { grid-column:1; grid-row:1 }
-    #wristTile { grid-column:1; grid-row:2; background:radial-gradient(ellipse at 50% 50%, #26272c 0, var(--rex-tile) 72%) }
-    #camera { grid-column:2; grid-row:1 / span 2; background:radial-gradient(ellipse at 45% 57%, #303034 0, var(--rex-tile) 68%) }
+    #camera { background:radial-gradient(ellipse at 50% 50%, #26272c 0, var(--rex-tile) 72%) }
     canvas,video { display:block; position:absolute; inset:0; width:100%; height:100%; object-fit:cover }
     #arm { cursor:grab; touch-action:none }
     #arm:active { cursor:grabbing }
-    .pill,footer { position:absolute; display:flex; align-items:center; gap:9px; padding:8px 12px;
+    #status,footer { position:fixed; z-index:4; display:flex; align-items:center; gap:9px; padding:8px 12px;
       border-radius:var(--rex-radius-pill); border:1px solid rgba(255,255,255,.12); pointer-events:none;
       background:var(--rex-glass-soft); backdrop-filter:blur(28px) saturate(180%); -webkit-backdrop-filter:blur(28px) saturate(180%);
-      box-shadow:0 4px 16px #0002 }
-    #status { top:14px; left:14px; font-variant-numeric:tabular-nums; max-width:calc(100% - 28px) }
+      box-shadow:0 4px 16px #0003 }
+    #status { top:26px; left:26px; font-variant-numeric:tabular-nums; max-width:calc(100% - 52px) }
     #status::before { content:''; width:6px; height:6px; flex:none; border-radius:50%; background:var(--rex-accent); box-shadow:0 0 9px #e6c38460 }
     #status[data-phase=fault]::before { background:#f48b79 }
-    .tag { top:12px; left:12px; padding:5px 9px; font-size:11px; color:var(--rex-muted); letter-spacing:.02em }
-    footer { bottom:12px; left:50%; transform:translateX(-50%); width:max-content; max-width:calc(100% - 24px);
-      flex-wrap:wrap; justify-content:center; gap:6px 12px; padding:7px 10px; font-size:10.5px; color:var(--rex-muted) }
+    footer { bottom:24px; left:50%; transform:translateX(-50%); width:max-content; max-width:calc(100% - 48px);
+      flex-wrap:wrap; justify-content:center; gap:7px 14px; font-size:11px; color:var(--rex-muted) }
     span { white-space:nowrap }
-    kbd { display:inline-block; font-weight:500; font-size:10px; font-family:inherit; line-height:15px; color:var(--rex-ink);
+    kbd { display:inline-block; font-weight:500; font-size:10px; font-family:inherit; line-height:16px; color:var(--rex-ink);
       padding:0 4px; border:1px solid var(--rex-active); background:#ffffff08; border-radius:4px; margin-right:3px }
     @media (max-width:760px) {
-      main { grid-template-columns:1fr; grid-template-rows:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1fr) }
-      #simTile { grid-column:1; grid-row:1 }
-      #wristTile { grid-column:1; grid-row:2 }
-      #camera { grid-column:1; grid-row:3 }
-      footer { gap:5px 8px; padding:6px 8px; font-size:10px }
+      main { grid-template-columns:1fr; grid-template-rows:repeat(2,minmax(0,1fr)) }
+      body.camera-only main { grid-template-rows:1fr }
+      footer { gap:5px 9px; padding:6px 8px; font-size:10px }
       #status { font-size:10px; padding:7px }
     }
   </style>
 </head>
 <body>
   <main>
-    <section id="simTile" aria-label="SO-101 simulation">
+    <section id="simTile" aria-label="SO-101 3D simulation">
       <canvas id="arm" aria-label="Drag the arm or gold tool point. Drag the floor to orbit."></canvas>
-      <div id="status" class="pill" role="status">Connecting</div>
-      <footer aria-label="Key guide">
-        <span><kbd>W S</kbd> Arm reach</span><span><kbd>A D</kbd> Shoulder turn</span>
-        <span><kbd>Q E</kbd> Elbow down / up</span><span><kbd>↑ ↓</kbd> Wrist nod</span>
-        <span><kbd>← →</kbd> Wrist roll</span><span><kbd>Z X</kbd> Claw close / open</span>
-        <span><kbd>Shift</kbd> Drag depth</span><span><kbd>U</kbd> Elevate</span>
-        <span><kbd>R</kbd> Ready</span><span><kbd>P</kbd><kbd>Esc</kbd> Park</span>
-      </footer>
-    </section>
-    <section id="wristTile" aria-label="Arm wrist camera feed">
-      <video id="wristVideo" muted autoplay playsinline disablepictureinpicture></video>
-      <div class="pill tag">Arm camera</div>
     </section>
     <section id="camera" aria-label="Laptop camera feed">
       <video id="laptopVideo" muted autoplay playsinline disablepictureinpicture></video>
-      <div class="pill tag">Laptop camera</div>
     </section>
   </main>
+  <div id="status" role="status">Connecting</div>
+  <footer aria-label="Key guide">
+    <span><kbd>W S</kbd> Arm reach</span><span><kbd>A D</kbd> Shoulder turn</span>
+    <span><kbd>Q E</kbd> Elbow down / up</span><span><kbd>↑ ↓</kbd> Wrist nod</span>
+    <span><kbd>← →</kbd> Wrist roll</span><span><kbd>Z X</kbd> Claw close / open</span>
+    <span><kbd>M</kbd> Switch view</span><span><kbd>U</kbd> Elevate</span>
+    <span><kbd>R</kbd> Ready</span><span><kbd>P</kbd><kbd>Esc</kbd> Park</span>
+  </footer>
   <script type="module" src="/static/controls.js"></script>
 </body>
 </html>
