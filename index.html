@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SO-101 Live</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #000;
+      color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    #camVideo {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      background: #050608;
+    }
+
+    .vignette {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background:
+        linear-gradient(to bottom, rgba(0,0,0,0.45) 0%, rgba(0,0,0,0) 22%),
+        linear-gradient(to top, rgba(0,0,0,0.72) 0%, rgba(0,0,0,0) 38%);
+    }
+
+    .top-left {
+      position: fixed;
+      top: 20px;
+      left: 20px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: rgba(15, 18, 24, 0.55);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      font-size: 13px;
+      font-weight: 500;
+      letter-spacing: 0.01em;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.35);
+      transition: background 0.2s, box-shadow 0.2s;
+    }
+    .dot.live {
+      background: #34d399;
+      box-shadow: 0 0 12px #34d399;
+      animation: pulse 1.8s infinite;
+    }
+    .dot.acting {
+      background: #fbbf24;
+      box-shadow: 0 0 12px #fbbf24;
+      animation: pulse 0.8s infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.55; transform: scale(1.25); }
+    }
+
+    .top-right {
+      position: fixed;
+      top: 20px;
+      right: 20px;
+      display: flex;
+      gap: 8px;
+    }
+
+    .icon-btn {
+      height: 38px;
+      padding: 0 14px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(15, 18, 24, 0.55);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      color: rgba(255, 255, 255, 0.9);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, transform 0.08s;
+    }
+    .icon-btn:hover { background: rgba(30, 36, 48, 0.75); }
+    .icon-btn:active { transform: scale(0.96); }
+
+    .bottom-ui {
+      position: fixed;
+      left: 50%;
+      bottom: 32px;
+      transform: translateX(-50%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+      width: min(92vw, 600px);
+    }
+
+    #caption {
+      max-width: 100%;
+      padding: 8px 16px;
+      border-radius: 14px;
+      background: rgba(12, 14, 20, 0.58);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      font-size: 14px;
+      line-height: 1.4;
+      text-align: center;
+      color: rgba(255, 255, 255, 0.92);
+      opacity: 0;
+      transform: translateY(6px);
+      transition: opacity 0.25s ease, transform 0.25s ease;
+      pointer-events: none;
+    }
+    #caption.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .dock {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px;
+      border-radius: 999px;
+      background: rgba(15, 18, 24, 0.65);
+      backdrop-filter: blur(22px);
+      -webkit-backdrop-filter: blur(22px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+    }
+
+    .btn {
+      border: none;
+      border-radius: 999px;
+      height: 48px;
+      padding: 0 26px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      transition: transform 0.08s ease, opacity 0.15s ease, background 0.15s ease;
+    }
+    .btn:active { transform: scale(0.96); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .btn-talk {
+      background: #fff;
+      color: #090b10;
+    }
+    .btn-talk.live {
+      background: #ef4444;
+      color: #fff;
+    }
+
+    .btn-ghost {
+      background: rgba(255, 255, 255, 0.1);
+      color: #fff;
+      padding: 0 18px;
+      font-size: 14px;
+    }
+    .btn-ghost:hover { background: rgba(255, 255, 255, 0.18); }
+    .btn-ghost.muted { background: rgba(239, 68, 68, 0.28); color: #fecaca; }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <video id="camVideo" autoplay playsinline muted></video>
+  <audio id="remoteAudio" autoplay></audio>
+  <div class="vignette"></div>
+
+  <div class="top-left">
+    <span id="statusDot" class="dot"></span>
+    <span id="statusText">Ready</span>
+  </div>
+
+  <div class="top-right">
+    <button id="switchCamBtn" class="icon-btn" title="Switch camera">Camera</button>
+  </div>
+
+  <div class="bottom-ui">
+    <div id="caption"></div>
+    <div class="dock">
+      <button id="talkBtn" class="btn btn-talk">Start Talking</button>
+      <button id="muteBtn" class="btn btn-ghost hidden">Mute</button>
+      <button id="parkBtn" class="btn btn-ghost">Park</button>
+    </div>
+  </div>
+
+  <script>
+    const camVideo = document.getElementById("camVideo");
+    const remoteAudio = document.getElementById("remoteAudio");
+    const statusDot = document.getElementById("statusDot");
+    const statusText = document.getElementById("statusText");
+    const caption = document.getElementById("caption");
+    const talkBtn = document.getElementById("talkBtn");
+    const muteBtn = document.getElementById("muteBtn");
+    const parkBtn = document.getElementById("parkBtn");
+    const switchCamBtn = document.getElementById("switchCamBtn");
+
+    let audioStream = null;
+    let videoStream = null;
+    let cameras = [];
+    let activeCamIdx = 0;
+    let pc = null;
+    let dc = null;
+    let frameTimer = null;
+    let captionTimer = null;
+    let micMuted = false;
+    let isLive = false;
+    let isActing = false;
+
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+
+    function showCaption(text, persist = false) {
+      if (!text) return;
+      caption.textContent = text;
+      caption.classList.add("show");
+      if (captionTimer) clearTimeout(captionTimer);
+      if (!persist) {
+        captionTimer = setTimeout(() => caption.classList.remove("show"), 5500);
+      }
+    }
+
+    function updateStatus() {
+      if (isActing) {
+        statusDot.className = "dot acting";
+        statusText.textContent = "Moving...";
+      } else if (isLive) {
+        statusDot.className = "dot live";
+        statusText.textContent = micMuted ? "Muted" : "Listening";
+      } else {
+        statusDot.className = "dot";
+        statusText.textContent = "Ready";
+      }
+    }
+
+    function findRobotCameraIndex(list) {
+      // 1. Exact match for SO-101 wrist camera (SHUNCCM / Sunplus / USB / UVC)
+      let idx = list.findIndex((c) => /shunccm|1bcf|2281|usb|uvc/i.test(c.label));
+      if (idx !== -1) return idx;
+      // 2. Otherwise any external camera that is NOT built-in FaceTime / iPhone / Desk View
+      idx = list.findIndex((c) => c.label && !/facetime|built-in|iphone|desk view|virtual|obs/i.test(c.label));
+      return idx;
+    }
+
+    async function openVideoDevice(deviceId) {
+      if (videoStream) {
+        videoStream.getTracks().forEach((t) => t.stop());
+        videoStream = null;
+        // Give macOS UVCAssistant a brief pause to release the USB camera cleanly
+        await new Promise((r) => setTimeout(r, 200));
+      }
+
+      // Use low-bandwidth 640x480 @ 15fps first — avoids USB 2.0 hub bandwidth drops on UVC cams
+      const preferred = deviceId
+        ? { deviceId: { exact: deviceId }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 30 } }
+        : { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 30 } };
+      try {
+        videoStream = await navigator.mediaDevices.getUserMedia({ video: preferred, audio: false });
+      } catch {
+        const fallback = deviceId ? { deviceId: { exact: deviceId } } : true;
+        videoStream = await navigator.mediaDevices.getUserMedia({ video: fallback, audio: false });
+      }
+
+      const vTrack = videoStream.getVideoTracks()[0];
+      camVideo.srcObject = videoStream;
+      camVideo.muted = true;
+      await camVideo.play().catch(() => {});
+
+      const updateCamPill = () => {
+        const name = vTrack?.label ? vTrack.label.replace(/\s*\(.*?\)\s*/g, "") : "Camera";
+        const w = camVideo.videoWidth || vTrack?.getSettings()?.width || 0;
+        const h = camVideo.videoHeight || vTrack?.getSettings()?.height || 0;
+        switchCamBtn.textContent = w ? `${name} · ${w}×${h}` : name;
+      };
+      updateCamPill();
+      camVideo.onloadedmetadata = () => {
+        camVideo.play().catch(() => {});
+        updateCamPill();
+      };
+      if (vTrack) {
+        vTrack.onmute = () => showCaption("Camera signal interrupted — check USB cable or click camera pill");
+        vTrack.onunmute = () => {
+          camVideo.play().catch(() => {});
+          updateCamPill();
+        };
+      }
+
+      if (pc && vTrack) {
+        const sender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
+        if (sender) await sender.replaceTrack(vTrack);
+      }
+      return vTrack;
+    }
+
+    async function initAudio() {
+      if (!audioStream) {
+        audioStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: false,
+        });
+        audioStream.getAudioTracks().forEach((t) => (t.enabled = !micMuted));
+      }
+    }
+
+    async function initMedia(forceDeviceId = null) {
+      // Check already-visible camera labels first
+      let devices = await navigator.mediaDevices.enumerateDevices();
+      cameras = devices.filter((d) => d.kind === "videoinput");
+
+      // If labels are hidden (permission not yet granted), do a quick unlock pass
+      if (!cameras.some((c) => c.label)) {
+        const tmp = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+        tmp.getTracks().forEach((t) => t.stop());
+        await new Promise((r) => setTimeout(r, 250));
+        devices = await navigator.mediaDevices.enumerateDevices();
+        cameras = devices.filter((d) => d.kind === "videoinput");
+      }
+
+      let targetId = forceDeviceId;
+      if (!targetId) {
+        const robotIdx = findRobotCameraIndex(cameras);
+        if (robotIdx !== -1) {
+          activeCamIdx = robotIdx;
+          targetId = cameras[robotIdx].deviceId;
+        } else if (cameras.length > 0) {
+          activeCamIdx = 0;
+          targetId = cameras[0].deviceId;
+        }
+      }
+
+      const vTrack = await openVideoDevice(targetId);
+      const actualId = vTrack?.getSettings()?.deviceId;
+      const actualIdx = cameras.findIndex((c) => c.deviceId === actualId);
+      if (actualIdx !== -1) activeCamIdx = actualIdx;
+    }
+
+    function startFrameSync() {
+      if (frameTimer) clearInterval(frameTimer);
+      frameTimer = setInterval(() => {
+        if (!camVideo.videoWidth || !camVideo.videoHeight) return;
+        const w = 480;
+        const h = Math.round((camVideo.videoHeight / camVideo.videoWidth) * w);
+        canvas.width = w;
+        canvas.height = h;
+        ctx.drawImage(camVideo, 0, 0, w, h);
+        fetch("/api/frame", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ data_url: canvas.toDataURL("image/jpeg", 0.72) }),
+        }).catch(() => {});
+      }, 900);
+    }
+
+    async function toggleLive() {
+      if (pc) {
+        pc.close();
+        pc = null;
+        dc = null;
+        isLive = false;
+        talkBtn.textContent = "Start Talking";
+        talkBtn.classList.remove("live");
+        muteBtn.classList.add("hidden");
+        updateStatus();
+        showCaption("Disconnected");
+        return;
+      }
+
+      talkBtn.disabled = true;
+      talkBtn.textContent = "Connecting...";
+      try {
+        await initAudio();
+        if (!videoStream) await initMedia();
+        startFrameSync();
+
+        pc = new RTCPeerConnection();
+        pc.ontrack = (e) => {
+          remoteAudio.srcObject = e.streams[0];
+          remoteAudio.play().catch(() => {});
+        };
+        pc.onconnectionstatechange = () => {
+          const st = pc?.connectionState;
+          isLive = st === "connected";
+          updateStatus();
+          if (st === "connected") {
+            showCaption("Connected — just talk to it!");
+          } else if (st === "failed" || st === "disconnected") {
+            showCaption("Connection lost");
+          }
+        };
+
+        for (const track of audioStream.getAudioTracks()) {
+          pc.addTrack(track, audioStream);
+        }
+        for (const track of videoStream.getVideoTracks()) {
+          const transceiver = pc.addTransceiver(track, { direction: "sendonly", streams: [videoStream] });
+          if (RTCRtpSender.getCapabilities) {
+            const caps = RTCRtpSender.getCapabilities("video");
+            if (caps?.codecs) {
+              const h264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === "video/h264");
+              const others = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== "video/h264");
+              if (h264.length && transceiver.setCodecPreferences) {
+                transceiver.setCodecPreferences([...h264, ...others]);
+              }
+            }
+          }
+        }
+
+        dc = pc.createDataChannel("oai-events");
+        dc.onmessage = (e) => {
+          try {
+            const evt = JSON.parse(e.data);
+            if (evt.type && !evt.type.includes("audio.delta")) {
+              fetch("/api/client-event", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(evt),
+              }).catch(() => {});
+            }
+          } catch {}
+        };
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        await new Promise((resolve) => {
+          if (pc.iceGatheringState === "complete") return resolve();
+          const timer = setTimeout(resolve, 1500);
+          pc.onicegatheringstatechange = () => {
+            if (pc.iceGatheringState === "complete") {
+              clearTimeout(timer);
+              resolve();
+            }
+          };
+        });
+
+        const res = await fetch("/api/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sdp: pc.localDescription.sdp, voice: "marin" }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.sdp) throw new Error(JSON.stringify(data.error || data));
+
+        await pc.setRemoteDescription({ type: "answer", sdp: data.sdp });
+        isLive = true;
+        talkBtn.textContent = "End";
+        talkBtn.classList.add("live");
+        muteBtn.classList.remove("hidden");
+        updateStatus();
+      } catch (err) {
+        if (pc) { pc.close(); pc = null; }
+        isLive = false;
+        talkBtn.textContent = "Start Talking";
+        talkBtn.classList.remove("live");
+        muteBtn.classList.add("hidden");
+        updateStatus();
+        showCaption(`Error: ${err.message || err}`);
+      } finally {
+        talkBtn.disabled = false;
+      }
+    }
+
+    function connectUIWS() {
+      const ws = new WebSocket(`ws://${location.host}/ws/ui`);
+      ws.onmessage = (e) => {
+        const msg = JSON.parse(e.data);
+        if (msg.type === "cook_status") {
+          isActing = !!msg.data.running;
+          updateStatus();
+          if (msg.data.summary && !msg.data.running) {
+            showCaption(msg.data.summary);
+          }
+        } else if (msg.type === "repl_start") {
+          isActing = true;
+          updateStatus();
+          showCaption(msg.data.explanation || "Moving...", true);
+        } else if (msg.type === "transcript") {
+          showCaption(msg.data.text);
+        }
+      };
+      ws.onclose = () => setTimeout(connectUIWS, 1500);
+    }
+
+    talkBtn.onclick = toggleLive;
+
+    muteBtn.onclick = () => {
+      micMuted = !micMuted;
+      if (audioStream) audioStream.getAudioTracks().forEach((t) => (t.enabled = !micMuted));
+      muteBtn.textContent = micMuted ? "Unmute" : "Mute";
+      muteBtn.classList.toggle("muted", micMuted);
+      updateStatus();
+    };
+
+    parkBtn.onclick = async () => {
+      showCaption("Parking arm...", true);
+      await fetch("/api/stop", { method: "POST" });
+      isActing = false;
+      updateStatus();
+      showCaption("Parked safely");
+    };
+
+    switchCamBtn.onclick = async () => {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      cameras = devices.filter((d) => d.kind === "videoinput");
+      if (cameras.length < 2) return;
+      activeCamIdx = (activeCamIdx + 1) % cameras.length;
+      await openVideoDevice(cameras[activeCamIdx].deviceId);
+    };
+
+    connectUIWS();
+    initMedia().catch(() => {
+      showCaption("Click Start Talking to enable camera & mic", true);
+    });
+  </script>
+</body>
+</html>

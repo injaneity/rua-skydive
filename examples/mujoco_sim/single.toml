@@ -1,7 +1,0 @@
-extends = ["so101-sim-only-no-real-arm", "so101-soft-gripper-camera-assembly"]
-name = "so101-skydive-simulator"
-# The upstream physical rest reference lies below our TCP floor. Start this
-# simulated plant at HOME. Never apply this pose to a hardware calibration.
-[rest_reference]
-joint_positions_radians = [0.0, -0.55, 0.65, 0.75, 0.0]
-joint_tolerances_radians = [0.15, 0.10, 0.10, 0.10, 6.3]
