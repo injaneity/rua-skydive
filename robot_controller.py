@@ -7,6 +7,14 @@ import time
 import serial
 
 BAUD = 1_000_000
+TICKS_PER_DEG = 4096 / 360
+RIGHT_SIGN = int(os.environ.get("SO101_RIGHT_SIGN", "1"))
+UP_SIGN = int(os.environ.get("SO101_UP_SIGN", "-1"))
+LEVEL_ROLL = int(os.environ.get("SO101_LEVEL_ROLL", "2079"))
+if RIGHT_SIGN not in (-1, 1) or UP_SIGN not in (-1, 1) or not 0 <= LEVEL_ROLL <= 4095:
+    raise ValueError("Invalid SO101 camera calibration")
+AIM_AXES = {"turnRight": (1, RIGHT_SIGN), "turnLeft": (1, -RIGHT_SIGN),
+            "lookUp": (4, UP_SIGN), "lookDown": (4, -UP_SIGN)}
 SERVO_IDS = range(1, 7)
 JOINT_NAMES = dict(zip(SERVO_IDS, ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")))
 NAME_TO_ID = {name: sid for sid, name in JOINT_NAMES.items()}
@@ -260,21 +268,52 @@ class SO101Controller:
     def _lift(self):
         if self._read(2, POSITION, 2) < 1400:
             self._move({1: 2047, 2: 1450, 3: 2700, 4: 2450, 5: 2047}, 1.2)
-        self._move({1: 2047, 2: 1860, 3: 2120, 4: 2047, 5: 2047, 6: 1850}, 1.1)
+        self._move({1: 2047, 2: 1860, 3: 2120, 4: 2047, 5: LEVEL_ROLL, 6: 1850}, 1.1)
 
     def _wave(self, cycles=2):
         cycles = max(1, min(6, int(cycles)))
         if self._read(2, POSITION, 2) < 1400:
             self._lift()
         for _ in range(cycles):
-            self._move({1: 2280, 4: 1720, 5: 2350, 6: 2200}, 0.55)
-            self._move({1: 1810, 4: 2350, 5: 1750, 6: 1650}, 0.55)
-        self._move({1: 2047, 4: 2047, 5: 2047, 6: 1850}, 0.5)
+            self._move({1: 2280, 4: 1720, 5: LEVEL_ROLL, 6: 2200}, 0.55)
+            self._move({1: 1810, 4: 2350, 5: LEVEL_ROLL, 6: 1650}, 0.55)
+        self._move({1: 2047, 4: 2047, 5: LEVEL_ROLL, 6: 1850}, 0.5)
+
+    def _aim(self, target, duration):
+        if self._read(2, POSITION, 2) < 1400:
+            raise ValueError("Lift before aiming")
+        target = {**target, 5: LEVEL_ROLL}
+        if self._resolve_pose(target) != target:
+            raise ValueError("Aim outside joint limits")
+        for sid, limit in ((1, 70), (4, 60)):
+            if sid in target and abs(target[sid] - 2047) > round(limit * TICKS_PER_DEG):
+                raise ValueError("Aim outside safe angle range")
+        self._move(target, duration)
+
+    def _relative(self, axis, deg=10, duration=0.6):
+        sid, sign = axis
+        if not 0 <= deg <= (70 if sid == 1 else 60):
+            raise ValueError("Expected positive degrees within aim range")
+        origin = self._read(sid, POSITION, 2)
+        self._aim({sid: origin + sign * round(deg * TICKS_PER_DEG)}, duration)
+
+    def _level(self, duration=0.6):
+        self._aim({}, duration)
+
+    def _nod(self, deg=10):
+        if not 1 <= deg <= 20:
+            raise ValueError("Nod range is 1..20 degrees")
+        origin = self._read(4, POSITION, 2)
+        if abs(origin - 2047) > round(60 * TICKS_PER_DEG):
+            raise ValueError("Cannot nod from outside aim range")
+        self._aim({4: origin - UP_SIGN * round(deg * TICKS_PER_DEG)}, 0.4)
+        self._aim({4: origin}, 0.4)
 
     def _look(self, pan_deg=0, tilt_deg=0, duration=0.6):
-        pan = max(-70, min(70, float(pan_deg)))
-        tilt = max(-60, min(60, float(tilt_deg)))
-        self._move({1: 2047 + pan * 4096 / 360, 4: 2047 - tilt * 4096 / 360}, duration)
+        if not -70 <= pan_deg <= 70 or not -60 <= tilt_deg <= 60:
+            raise ValueError("Expected pan ±70 and tilt ±60 degrees")
+        self._aim({1: 2047 + RIGHT_SIGN * round(pan_deg * TICKS_PER_DEG),
+                   4: 2047 + UP_SIGN * round(tilt_deg * TICKS_PER_DEG)}, duration)
 
     def _gripper(self, open_frac=0.5, duration=0.4):
         low, high = self.limits[6]
@@ -302,10 +341,13 @@ class SO101Controller:
             if self.fault:
                 raise RuntimeError(self.fault)
             actions = {"enable": self._enable, "lift": self._lift, "wave": self._wave, "snap": self._snap, "look": self._look,
+                       "levelCamera": self._level, "nod": self._nod,
                        "gripper": self._gripper, "move": lambda pose, duration=0.8: self._move(pose, duration)}
             try:
                 self._open()
-                if method != "state":
+                if method in AIM_AXES:
+                    self._relative(AIM_AXES[method], **args)
+                elif method != "state":
                     actions[method](**args)
                 return self._snapshot()
             except (OSError, RuntimeError) as exc:

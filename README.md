@@ -31,10 +31,15 @@ Parking blocks new work until the shoulder is below 1400 ticks and all six torqu
 
 Run `everystate specs/LiveRobot.tla` for the bounded concurrency model. It assumes scheduled tasks progress and I/O terminates. It does not verify physical motion, recognition accuracy, hostile clients or hardware failure recovery. Each JS cell has its own context; await `robot.sleep()` instead of scheduling callbacks. The Node VM is not a security boundary.
 
+## Run history and camera alignment
+
+The server saves transcripts, model requests and replies, JS results, joint readings and selected wrist JPEGs in `runs/YYYYMMDD-HHMMSS_<session_id>/`. These private records are ignored by Git and remain on disk until removed. See [run analysis](RUN_ANALYSIS.md) for the event schema, direction probes and camera calibration. The default roll reference (2079 ticks) is a model estimate, not an optical measurement of your installation.
+
 ## Files
 
 - `live_robot_server.py` — aiohttp WebRTC/sideband server + GPT-Live-1.2 → GPT-6.2-Sol Ultrafast Code Mode bridge
 - `js_repl.mjs` — persistent Node.js VM REPL exposing the async `robot.*` API
+- `run_log.py` — local event journal and wrist-frame selection
 - `robot_controller.py` — thread-safe SO-101 Feetech STS3215 serial controller with hardware safety & auto-park
 - `index.html` — minimal full-screen wrist-camera + voice UI (`SHUNCCM` auto-select at `640×480 @ 15fps`)
 - `probe_so101.py` — read-only, exclusive USB probe; stop the daemon before probing
