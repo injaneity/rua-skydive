@@ -25,7 +25,7 @@ class Teleop:
         self.sample = {}
         self.motion = Motion()
         self.last_contact = self.last_input = time.monotonic()
-        self.next_probe = self.next_check = 0
+        self.next_probe = self.next_check = self.next_readback = 0
         self.reset_count = 0
         self.sim_parked = False
         self.park = None
@@ -94,16 +94,19 @@ class Teleop:
     async def read(self, target=None, wake=False, *, speed=1800, acc=60, margin=40):
         now = time.monotonic()
         check = now >= self.next_check or self.connected is not True
+        read_pos = check or wake or target is None or now >= self.next_readback
         sample = await asyncio.to_thread(
             self.ctrl.robot.teleop_sample, self.ticket, target,
-            wake=wake, check=check, speed=speed, acc=acc, margin=margin,
+            wake=wake, check=check, read_pos=read_pos, speed=speed, acc=acc, margin=margin,
         )
         if self.ticket.is_set():
             raise MotionCancelled()
         if not sample['connected'] and not sample.get('unplugged'):
             raise RuntimeError(f"Hardware fault: {sample.get('error', 'unknown')}")
         if check:
-            self.next_check = now + 0.2
+            self.next_check = now + 0.35
+        if read_pos:
+            self.next_readback = now + 0.12
         if self.connected != sample['connected']:
             self.epoch += 1
             self.clear_input()

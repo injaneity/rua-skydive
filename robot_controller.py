@@ -163,7 +163,7 @@ class SO101Controller:
         self.port = self.port or find_so101_port()
         if self._missing():
             raise ArmUnplugged('Arm unplugged')
-        self._ser = serial.Serial(self.port, BAUD, timeout=0.02, write_timeout=0.05, exclusive=True)
+        self._ser = serial.Serial(self.port, BAUD, timeout=0.02, write_timeout=0.2, exclusive=True)
         time.sleep(0.05)
         self.limits = {}
         for sid in SERVO_IDS:
@@ -287,7 +287,7 @@ class SO101Controller:
                 raise OSError('Short sync write')
             return round((time.perf_counter_ns() - start) / 1e6, 3)
 
-    def teleop_sample(self, ticket, target=None, *, wake=False, check=False, speed=1800, acc=60, margin=40):
+    def teleop_sample(self, ticket, target=None, *, wake=False, check=False, read_pos=True, speed=1800, acc=60, margin=40):
         with self._lock:
             self._ticket = ticket
             self._check_cancel()
@@ -304,9 +304,9 @@ class SO101Controller:
                         raise ValueError('Support arm at rest before lifting')
                     self._enable()
                 elapsed = self._sync_write(target, speed=speed, acc=acc, margin=margin) if target is not None else None
-                positions = self._positions()
+                ticks = list(self._positions().values()) if (read_pos or wake or target is None) else [int(target[sid]) for sid in SERVO_IDS]
                 return {'connected': True, 'torque_enabled': self.torque_enabled, 'min_voltage': self._voltage,
-                        'ticks': list(positions.values()), 'limits': list(self.limits.values()), 'write_ms': elapsed}
+                        'ticks': ticks, 'limits': list(self.limits.values()), 'write_ms': elapsed}
             except (OSError, RuntimeError, TerminalError) as exc:
                 return self._bus_error(exc)
 

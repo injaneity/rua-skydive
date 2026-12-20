@@ -2,15 +2,17 @@ import * as Three from './three.module.min.js';
 
 const vector = (...coords) => new Three.Vector3(...coords);
 const up = vector(0, 0, 1);
-const gold = 0xe6c384;
 const clamp = Three.MathUtils.clamp;
-const solid = (color, roughness = 0.52, metalness = 0.08) => new Three.MeshStandardMaterial({color, roughness, metalness});
-const plastic = solid(0xe4ddd0, 0.56, 0.05), motor = solid(0x26282b, 0.46, 0.16), bracket = solid(0xc4beb4, 0.44, 0.18);
-const rubber = solid(0x323438, 0.78, 0.04), alloy = solid(0xc6c8cc, 0.28, 0.82), brass = solid(gold, 0.34, 0.68);
-for (const material of [plastic, motor, bracket]) material.flatShading = true;
+const solid = (color, roughness = 0.45, metalness = 0.1) => new Three.MeshStandardMaterial({color, roughness, metalness});
 
-const TRAY_Z = 36;
-const TRAY_BOUNDS = {minX: 132, maxX: 332, minY: -162, maxY: 162};
+// High-contrast arm materials so every link & joint pops unmistakably against the studio floor
+const plastic = solid(0xf1f3f7, 0.42, 0.06);
+const motor = solid(0x282d37, 0.46, 0.18);
+const bracket = solid(0xd4d8e0, 0.36, 0.24);
+const rubber = solid(0x34d399, 0.48, 0.08); // bright emerald jaw tips for instant claw visibility
+const alloy = solid(0xdce2ec, 0.26, 0.8);
+const brass = solid(0xf59e0b, 0.32, 0.55);
+for (const material of [plastic, motor, bracket]) material.flatShading = true;
 
 function part(group, geometry, material, position = [0, 0, 0]) {
   const mesh = new Three.Mesh(geometry, material);
@@ -22,26 +24,6 @@ function part(group, geometry, material, position = [0, 0, 0]) {
 
 function box(group, size, position, material) {
   return part(group, new Three.BoxGeometry(...size), material, position);
-}
-
-function chamferBox(group, size, position, material, bevel = 2.2) {
-  const [w, d, h] = size;
-  const hw = w / 2 - bevel, hd = d / 2 - bevel;
-  const shape = new Three.Shape();
-  shape.moveTo(-hw, -hd);
-  shape.lineTo(hw, -hd);
-  shape.lineTo(hw, hd);
-  shape.lineTo(-hw, hd);
-  shape.closePath();
-  const geo = new Three.ExtrudeGeometry(shape, {
-    depth: Math.max(1, h - 2 * bevel),
-    bevelEnabled: true,
-    bevelThickness: bevel,
-    bevelSize: bevel,
-    bevelSegments: 2,
-  });
-  geo.translate(0, 0, -(h - 2 * bevel) / 2);
-  return part(group, geo, material, position);
 }
 
 function disk(group, radius, length, position, material) {
@@ -59,6 +41,53 @@ function profile(group, points, width, material) {
   return body;
 }
 
+function texture(width, height, draw) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  draw(canvas.getContext('2d'));
+  const map = new Three.CanvasTexture(canvas);
+  map.colorSpace = Three.SRGBColorSpace;
+  map.anisotropy = 8;
+  return map;
+}
+
+function makeBadge(text, accent) {
+  const map = texture(320, 72, ctx => {
+    ctx.clearRect(0, 0, 320, 72);
+    ctx.fillStyle = 'rgba(15, 18, 24, 0.88)';
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.roundRect(6, 6, 308, 60, 14);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.arc(28, 36, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '700 26px Inter, -apple-system, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, 48, 37);
+  });
+  const sprite = new Three.Sprite(new Three.SpriteMaterial({
+    map, transparent: true, depthTest: false, depthWrite: false,
+  }));
+  sprite.scale.set(108, 24.3, 1);
+  sprite.renderOrder = 10;
+  return sprite;
+}
+
+function makeJointRing(radius, hex) {
+  const ring = new Three.Mesh(
+    new Three.TorusGeometry(radius, 3.2, 16, 48),
+    new Three.MeshBasicMaterial({color: hex, transparent: true, opacity: 0.95, depthTest: false}),
+  );
+  ring.renderOrder = 6;
+  return ring;
+}
+
 function hand(wrist) {
   box(wrist, [55, 31, 8], [1, 0, -2], plastic);
   box(wrist, [58, 5, 36], [1, -15, -22], plastic);
@@ -68,7 +97,7 @@ function hand(wrist) {
   wrist.add(jaw);
   jaw.position.set(20.2, 0, -23.4);
   profile(jaw, [[-9,5],[7,6],[13,-15],[4,-40],[-4,-39],[3,-15]], 21, bracket);
-  disk(jaw, 10, 29, [0,0,0], rubber).rotation.x = 0;
+  disk(jaw, 10, 29, [0,0,0], motor).rotation.x = 0;
   disk(jaw, 6, 31, [0,0,0], brass).rotation.x = 0;
   for (const side of [-1,1]) {
     const finger = new Three.Group();
@@ -81,6 +110,7 @@ function hand(wrist) {
     }
     box(finger,[12,24,8],[22,0,-59],brass);
   }
+  // Wrist camera module
   const board = new Three.Group();
   board.position.set(2.711747, 71.420501, 2.218447);
   board.rotation.set(2.705260341, 0.000000307, 0, 'ZYX');
@@ -88,12 +118,20 @@ function hand(wrist) {
   box(wrist, [25,60,6], [2,41,5], bracket);
   box(board, [39,39,6], [0,0,-3], motor);
   box(board, [37,37,2], [0,0,1], solid(0x27504b, 0.5, 0.15));
-  box(board, [23,23,6], [0,0,4], rubber);
-  for (const across of [-15,15]) for (const vertical of [-15,15]) disk(board, 1.8, 3, [across,vertical,2], alloy);
+  box(board, [23,23,6], [0,0,4], motor);
   disk(board, 10, 9, [0,0,10], motor);
   disk(board, 8.5, 2, [0,0,14.5], brass);
-  disk(board, 7, 2, [0,0,15], solid(0x13232f, 0.15, 0.6));
-  return {jaw, board};
+  disk(board, 7, 2, [0,0,15], solid(0x38bdf8, 0.2, 0.5));
+
+  // Clear forward aim beam extending straight out of the claw (-Z in wrist frame)
+  const aimGeo = new Three.BufferGeometry().setFromPoints([vector(0, 0, -106), vector(0, 0, -235)]);
+  const aimLine = new Three.Line(aimGeo, new Three.LineDashedMaterial({
+    color: 0x34d399, dashSize: 7, gapSize: 5, transparent: true, opacity: 0.9,
+  }));
+  aimLine.computeLineDistances();
+  wrist.add(aimLine);
+
+  return {jaw};
 }
 
 async function buildArm(links) {
@@ -113,337 +151,133 @@ async function buildArm(links) {
   }
 }
 
-function texture(width, height, draw) {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  draw(canvas.getContext('2d'));
-  const map = new Three.CanvasTexture(canvas);
-  map.colorSpace = Three.SRGBColorSpace;
-  map.anisotropy = 8;
-  return map;
-}
-
 function studio(group) {
-  const map = texture(2048, 2048, context => {
-    const gradient = context.createRadialGradient(1200, 1024, 120, 1024, 1024, 920);
-    gradient.addColorStop(0, '#2e2f34');
-    gradient.addColorStop(1, '#16171a');
-    context.fillStyle = gradient;
-    context.fillRect(0, 0, 2048, 2048);
-    for (let index = 24; index < 2048; index += 50) {
-      context.fillStyle = '#ffffff16';
-      context.fillRect(index, 0, 1, 2048);
-      context.fillRect(0, index, 2048, 1);
-      for (let other = 24; other < 2048; other += 50) {
-        context.fillStyle = '#ffffff2a';
-        context.fillRect(index - 1, other, 3, 1);
-        context.fillRect(index, other - 1, 1, 3);
-      }
+  const map = texture(2048, 2048, ctx => {
+    const gradient = ctx.createRadialGradient(1150, 1024, 80, 1024, 1024, 920);
+    gradient.addColorStop(0, '#2c313c');
+    gradient.addColorStop(1, '#161920');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, 2048, 2048);
+    // Crisp 50mm grid with emphasized 100mm major lines
+    for (let i = 24; i < 2048; i += 50) {
+      const major = ((i - 24) % 100) === 0;
+      ctx.fillStyle = major ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.07)';
+      ctx.fillRect(i, 0, major ? 2 : 1, 2048);
+      ctx.fillRect(0, i, 2048, major ? 2 : 1);
     }
+    // Reach circle guide around robot base
+    ctx.strokeStyle = 'rgba(230, 195, 132, 0.25)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(1024, 1024, 340, 0, Math.PI * 2);
+    ctx.stroke();
   });
-  const floor = part(group, new Three.PlaneGeometry(2048, 2048), new Three.MeshStandardMaterial({map, roughness: 0.92, metalness: 0.04}));
+  const floor = part(group, new Three.PlaneGeometry(2048, 2048),
+    new Three.MeshStandardMaterial({map, roughness: 0.9, metalness: 0.05}));
   floor.castShadow = false;
 
-  // Machined elevated work tray so graspable props sit comfortably clear of the real desk
-  const trayW = TRAY_BOUNDS.maxX - TRAY_BOUNDS.minX + 44;
-  const trayD = TRAY_BOUNDS.maxY - TRAY_BOUNDS.minY + 44;
-  const trayCx = (TRAY_BOUNDS.minX + TRAY_BOUNDS.maxX) / 2;
-  const trayCy = (TRAY_BOUNDS.minY + TRAY_BOUNDS.maxY) / 2;
-  const trayTopMap = texture(1024, 1024, ctx => {
-    ctx.fillStyle = '#25262b';
-    ctx.fillRect(0, 0, 1024, 1024);
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-    ctx.lineWidth = 2;
-    for (let i = 64; i < 1024; i += 64) {
-      ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, 1024); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(1024, i); ctx.stroke();
-    }
-    ctx.strokeStyle = 'rgba(230,195,132,0.22)';
-    ctx.lineWidth = 6;
-    ctx.strokeRect(10, 10, 1004, 1004);
-  });
-  const trayBody = chamferBox(group, [trayW, trayD, TRAY_Z], [trayCx, trayCy, TRAY_Z / 2],
-    new Three.MeshStandardMaterial({color: 0x222327, roughness: 0.72, metalness: 0.16}), 2.5);
-  trayBody.castShadow = trayBody.receiveShadow = true;
-  const traySurface = part(group, new Three.PlaneGeometry(trayW - 8, trayD - 8),
-    new Three.MeshStandardMaterial({map: trayTopMap, roughness: 0.8, metalness: 0.08}),
-    [trayCx, trayCy, TRAY_Z + 0.15]);
-  traySurface.castShadow = false;
-
-  for (const [text, along, across] of [['FRONT', 406, 0], ['LEFT', 225, 224], ['RIGHT', 225, -224]]) {
-    const labelMap = texture(384, 96, context => {
-      context.fillStyle = 'rgba(255,255,255,.52)';
-      context.font = '500 46px Inter, sans-serif';
-      context.textAlign = 'center';
-      context.fillText(text.split('').join(' '), 192, 66);
+  // High-contrast floor direction labels showing WASD directly on the workspace floor
+  const labels = [
+    ['FRONT · W', 395, 0, '#e6c384'],
+    ['BACK · S', -195, 0, '#94a3b8'],
+    ['LEFT · A', 150, 275, '#38bdf8'],
+    ['RIGHT · D', 150, -275, '#38bdf8'],
+  ];
+  for (const [text, along, across, color] of labels) {
+    const labelMap = texture(512, 96, ctx => {
+      ctx.fillStyle = 'rgba(15, 18, 24, 0.72)';
+      ctx.beginPath();
+      ctx.roundRect(12, 10, 488, 76, 16);
+      ctx.fill();
+      ctx.fillStyle = color;
+      ctx.font = '700 44px Inter, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, 256, 49);
     });
-    const label = part(group, new Three.PlaneGeometry(80, 20),
-      new Three.MeshBasicMaterial({map: labelMap, transparent: true, depthWrite: false}), [along, across, 0.4]);
+    const label = part(group, new Three.PlaneGeometry(132, 25),
+      new Three.MeshBasicMaterial({map: labelMap, transparent: true, depthWrite: false}), [along, across, 0.6]);
     label.castShadow = label.receiveShadow = false;
   }
 }
 
-function targets(scene, wristGroup) {
-  const objects = [];
+function jointAnnotations(group) {
+  // Distinct color-coded rings + floating 3D badges for Shoulder, Elbow, Wrist, and Claw
+  const shoulderRing = makeJointRing(32, 0xf59e0b);
+  const elbowRing = makeJointRing(28, 0x38bdf8);
+  const wristRing = makeJointRing(24, 0xa78bfa);
 
-  const redCube = chamferBox(scene, [44, 44, 44], [240, -78, TRAY_Z + 22], solid(0xd95348, 0.44, 0.08), 2.4);
-  redCube.rotation.z = 0.2;
-  redCube.name = 'cube';
+  const shoulderLabel = makeBadge('SHOULDER · A/D', '#f59e0b');
+  const elbowLabel = makeBadge('ELBOW · Q/E', '#38bdf8');
+  const wristLabel = makeBadge('WRIST · ↑↓ ←→', '#a78bfa');
+  const clawLabel = makeBadge('CLAW · Z/X', '#34d399');
 
-  const blueCyl = new Three.Group();
-  blueCyl.name = 'cylinder';
-  blueCyl.position.set(275, 68, TRAY_Z + 31);
-  disk(blueCyl, 21, 62, [0, 0, 0], solid(0x4689e0, 0.36, 0.18));
-  disk(blueCyl, 19.5, 2.5, [0, 0, 30.2], alloy);
-  scene.add(blueCyl);
+  // Glowing claw TCP orb + vertical drop-line to bright floor target crosshair
+  const orb = new Three.Mesh(
+    new Three.SphereGeometry(9, 28, 18),
+    new Three.MeshBasicMaterial({color: 0x34d399, depthTest: false, transparent: true, opacity: 0.95}),
+  );
+  orb.renderOrder = 8;
 
-  const greenCube = chamferBox(scene, [40, 40, 40], [185, 88, TRAY_Z + 20], solid(0x4fb383, 0.46, 0.08), 2.2);
-  greenCube.rotation.z = -0.18;
-  greenCube.name = 'green_cube';
-
-  for (const [mesh, radius, halfH] of [[redCube, 23, 22], [blueCyl, 21, 31], [greenCube, 21, 20]]) {
-    objects.push({
-      mesh,
-      radius,
-      halfH,
-      startPos: mesh.position.clone(),
-      startQuat: mesh.quaternion.clone(),
-      vel: vector(),
-      localPos: vector(),
-      localQuat: new Three.Quaternion(),
-    });
-  }
-
-  // Brass-rimmed target drop zone on the tray
-  const padPos = vector(195, -108, TRAY_Z + 0.6);
-  const padRadius = 46;
-  const padMat = new Three.MeshStandardMaterial({color: 0x3b3528, roughness: 0.6, metalness: 0.35});
-  const padDisk = disk(scene, padRadius, 1.4, [padPos.x, padPos.y, TRAY_Z + 0.7], padMat);
-  padDisk.castShadow = false;
-  const rimMat = new Three.MeshBasicMaterial({color: gold, transparent: true, opacity: 0.85});
-  const rim = new Three.Mesh(new Three.RingGeometry(padRadius - 3, padRadius, 64), rimMat);
-  rim.position.set(padPos.x, padPos.y, TRAY_Z + 1.55);
-  scene.add(rim);
-
-  // Grasp readiness ring under the nearest in-range object
-  const cueMat = new Three.MeshBasicMaterial({color: gold, transparent: true, opacity: 0, depthWrite: false});
-  const cueRing = new Three.Mesh(new Three.RingGeometry(27, 31, 48), cueMat);
-  cueRing.position.set(0, 0, TRAY_Z + 1.7);
-  scene.add(cueRing);
-
-  let held = null;
-  let lastTcp = null;
-  const invWrist = new Three.Matrix4();
-  const wristQuat = new Three.Quaternion();
-  const invWristQuat = new Three.Quaternion();
-  const uprightQuat = new Three.Quaternion();
-  const tmp = vector();
-
-  function reset() {
-    held = null;
-    lastTcp = null;
-    for (const item of objects) {
-      item.mesh.position.copy(item.startPos);
-      item.mesh.quaternion.copy(item.startQuat);
-      item.vel.set(0, 0, 0);
-    }
-  }
-
-  function supportZ(item) {
-    const onPad = Math.hypot(item.mesh.position.x - padPos.x, item.mesh.position.y - padPos.y) < padRadius - 6;
-    let floor = TRAY_Z + (onPad ? 1.5 : 0) + item.halfH;
-    for (const other of objects) {
-      if (other === item || other === held) continue;
-      const horiz = Math.hypot(item.mesh.position.x - other.mesh.position.x, item.mesh.position.y - other.mesh.position.y);
-      const topOther = other.mesh.position.z + other.halfH;
-      if (horiz < other.radius + item.radius * 0.45 && item.mesh.position.z >= topOther - 12) {
-        floor = Math.max(floor, topOther + item.halfH);
-      }
-    }
-    return floor;
-  }
-
-  function update(tcp, aperture, elapsed) {
-    wristGroup.updateWorldMatrix(true, false);
-    wristGroup.getWorldQuaternion(wristQuat);
-    const tcpDelta = lastTcp ? tmp.copy(tcp).sub(lastTcp) : tmp.set(0, 0, 0);
-
-    // Release when gripper opens cleanly
-    if (held && aperture > 0.48) {
-      if (elapsed > 0.001) {
-        held.vel.copy(tcpDelta).divideScalar(elapsed).clampLength(0, 260);
-      }
-      held = null;
-    }
-
-    // Continuous grasp whenever jaws close around a nearby object
-    let nearest = null;
-    let nearestDist = 46;
-    for (const item of objects) {
-      const d = item.mesh.position.distanceTo(tcp);
-      if (d < nearestDist) {
-        nearestDist = d;
-        nearest = item;
-      }
-    }
-
-    if (!held && aperture <= 0.40 && nearest) {
-      held = nearest;
-      invWrist.copy(wristGroup.matrixWorld).invert();
-      held.localPos.copy(held.mesh.position).applyMatrix4(invWrist);
-      // Gently pull object center toward the jaw pinch point while keeping natural offset
-      const tcpLocal = tcp.clone().applyMatrix4(invWrist);
-      held.localPos.lerp(tcpLocal, 0.55);
-      invWristQuat.copy(wristQuat).invert();
-      held.localQuat.copy(invWristQuat).multiply(held.mesh.quaternion);
-      held.vel.set(0, 0, 0);
-    }
-
-    // Visual cue ring under graspable or carried object
-    if (held) {
-      cueRing.position.set(held.mesh.position.x, held.mesh.position.y, TRAY_Z + 1.8);
-      cueMat.opacity = 0.72;
-    } else if (nearest) {
-      cueRing.position.set(nearest.mesh.position.x, nearest.mesh.position.y, TRAY_Z + 1.8);
-      cueMat.opacity = 0.48;
-    } else {
-      cueMat.opacity = 0;
-    }
-
-    // Step carried & free objects
-    for (const item of objects) {
-      const pos = item.mesh.position;
-      if (item === held) {
-        pos.copy(item.localPos).applyMatrix4(wristGroup.matrixWorld);
-        item.mesh.quaternion.copy(wristQuat).multiply(item.localQuat);
-        const floor = TRAY_Z + item.halfH;
-        if (pos.z < floor) pos.z = floor;
-        continue;
-      }
-
-      if (elapsed > 0) {
-        // Gentle lateral push when closed gripper nudges an object
-        if (aperture <= 0.45 && tcpDelta.lengthSq() > 0.01) {
-          const d = pos.distanceTo(tcp);
-          if (d < item.radius + 16 && Math.abs(pos.z - tcp.z) < item.halfH + 18) {
-            pos.x += tcpDelta.x * 0.75;
-            pos.y += tcpDelta.y * 0.75;
-          }
-        }
-
-        // Gravity & horizontal damping
-        item.vel.z -= 9810 * elapsed;
-        pos.addScaledVector(item.vel, elapsed);
-        item.vel.x *= Math.exp(-8 * elapsed);
-        item.vel.y *= Math.exp(-8 * elapsed);
-
-        // Keep objects on the work tray
-        pos.x = clamp(pos.x, TRAY_BOUNDS.minX + item.radius, TRAY_BOUNDS.maxX - item.radius);
-        pos.y = clamp(pos.y, TRAY_BOUNDS.minY + item.radius, TRAY_BOUNDS.maxY - item.radius);
-
-        // Table / stack landing + gentle upright settle
-        const floor = supportZ(item);
-        if (pos.z <= floor) {
-          pos.z = floor;
-          item.vel.z = item.vel.z < -260 ? -item.vel.z * 0.14 : 0;
-          item.vel.x *= Math.exp(-16 * elapsed);
-          item.vel.y *= Math.exp(-16 * elapsed);
-          const yaw = Math.atan2(
-            2 * (item.mesh.quaternion.w * item.mesh.quaternion.z + item.mesh.quaternion.x * item.mesh.quaternion.y),
-            1 - 2 * (item.mesh.quaternion.y ** 2 + item.mesh.quaternion.z ** 2),
-          );
-          uprightQuat.setFromAxisAngle(up, yaw);
-          item.mesh.quaternion.slerp(uprightQuat, Math.min(1, 14 * elapsed));
-        }
-      }
-    }
-
-    // Soft horizontal collision separation between resting objects at similar heights
-    for (let i = 0; i < objects.length; i++) {
-      for (let j = i + 1; j < objects.length; j++) {
-        const a = objects[i], b = objects[j];
-        if (a === held || b === held) continue;
-        if (Math.abs(a.mesh.position.z - b.mesh.position.z) >= a.halfH + b.halfH - 4) continue;
-        const dx = b.mesh.position.x - a.mesh.position.x;
-        const dy = b.mesh.position.y - a.mesh.position.y;
-        const dist = Math.hypot(dx, dy);
-        const minDist = a.radius + b.radius + 1;
-        if (dist > 0.01 && dist < minDist) {
-          const push = (minDist - dist) * 0.5;
-          const nx = dx / dist, ny = dy / dist;
-          a.mesh.position.x = clamp(a.mesh.position.x - nx * push, TRAY_BOUNDS.minX + a.radius, TRAY_BOUNDS.maxX - a.radius);
-          a.mesh.position.y = clamp(a.mesh.position.y - ny * push, TRAY_BOUNDS.minY + a.radius, TRAY_BOUNDS.maxY - a.radius);
-          b.mesh.position.x = clamp(b.mesh.position.x + nx * push, TRAY_BOUNDS.minX + b.radius, TRAY_BOUNDS.maxX - b.radius);
-          b.mesh.position.y = clamp(b.mesh.position.y + ny * push, TRAY_BOUNDS.minY + b.radius, TRAY_BOUNDS.maxY - b.radius);
-        }
-      }
-    }
-
-    // Highlight brass drop pad when an object rests on it
-    const padOccupied = objects.some(item =>
-      item !== held &&
-      Math.hypot(item.mesh.position.x - padPos.x, item.mesh.position.y - padPos.y) < padRadius - 6 &&
-      item.mesh.position.z <= TRAY_Z + item.halfH + 4,
-    );
-    rimMat.color.setHex(padOccupied ? 0x8ce0a8 : gold);
-    padMat.color.setHex(padOccupied ? 0x263a2e : 0x3b3528);
-
-    lastTcp = (lastTcp || vector()).copy(tcp);
-  }
-
-  return {reset, update};
-}
-
-function handle(group) {
-  const glow = texture(128, 128, context => {
-    const fade = context.createRadialGradient(64, 64, 6, 64, 64, 64);
-    fade.addColorStop(0, '#ffd79348');
-    fade.addColorStop(1, '#e6c38400');
-    context.fillStyle = fade;
-    context.fillRect(0, 0, 128, 128);
-  });
-  const orb = new Three.Mesh(new Three.SphereGeometry(7.5, 32, 20),
-    new Three.MeshBasicMaterial({color: gold, depthTest: false, transparent: true, opacity: 0.92}));
-  orb.renderOrder = 4;
-  const sprite = new Three.Sprite(new Three.SpriteMaterial({
-    map: glow, blending: Three.AdditiveBlending, depthWrite: false, depthTest: false,
-  }));
-  sprite.scale.set(50, 50, 1);
-  orb.add(sprite);
-  const foot = new Three.Mesh(new Three.RingGeometry(9, 10.8, 48),
-    new Three.MeshBasicMaterial({color: gold, transparent: true, opacity: 0.82}));
-  const line = new Three.Line(new Three.BufferGeometry().setFromPoints([vector(), up]),
-    new Three.LineDashedMaterial({color: gold, dashSize: 4, gapSize: 4, transparent: true, opacity: 0.8}));
+  const foot = new Three.Mesh(
+    new Three.RingGeometry(12, 16, 48),
+    new Three.MeshBasicMaterial({color: 0x34d399, transparent: true, opacity: 0.9}),
+  );
+  const line = new Three.Line(
+    new Three.BufferGeometry().setFromPoints([vector(), up]),
+    new Three.LineDashedMaterial({color: 0x34d399, dashSize: 6, gapSize: 4, transparent: true, opacity: 0.9}),
+  );
   line.frustumCulled = false;
-  group.add(orb, foot, line);
 
-  function update(tcp) {
+  group.add(
+    shoulderRing, elbowRing, wristRing,
+    shoulderLabel, elbowLabel, wristLabel, clawLabel,
+    orb, foot, line,
+  );
+
+  const pShoulder = vector(), pElbow = vector(), pWrist = vector();
+  const zAxis = vector(), qAlign = new Three.Quaternion();
+
+  function placeRing(ring, frameArr, outPos) {
+    outPos.set(frameArr[3], frameArr[7], frameArr[11]);
+    ring.position.copy(outPos);
+    zAxis.set(frameArr[2], frameArr[6], frameArr[10]).normalize();
+    qAlign.setFromUnitVectors(up, zAxis);
+    ring.quaternion.copy(qAlign);
+  }
+
+  function update(frames, tcp) {
+    placeRing(shoulderRing, frames[1], pShoulder);
+    placeRing(elbowRing, frames[2], pElbow);
+    placeRing(wristRing, frames[3], pWrist);
+
+    shoulderLabel.position.set(pShoulder.x - 45, pShoulder.y - 68, pShoulder.z + 18);
+    elbowLabel.position.set(pElbow.x - 10, pElbow.y + 72, pElbow.z + 28);
+    wristLabel.position.set(pWrist.x + 15, pWrist.y - 72, pWrist.z + 32);
+    clawLabel.position.set(tcp.x + 18, tcp.y + 62, tcp.z + 26);
+
     orb.position.copy(tcp);
-    const overTray = tcp.x >= TRAY_BOUNDS.minX - 22 && tcp.x <= TRAY_BOUNDS.maxX + 22 &&
-      tcp.y >= TRAY_BOUNDS.minY - 22 && tcp.y <= TRAY_BOUNDS.maxY + 22;
-    const baseZ = overTray ? TRAY_Z + 0.5 : 0.65;
-    foot.position.set(tcp.x, tcp.y, baseZ);
+    foot.position.set(tcp.x, tcp.y, 0.8);
     line.position.copy(foot.position);
-    line.geometry.attributes.position.setZ(1, Math.max(0, tcp.z - baseZ));
+    line.geometry.attributes.position.setZ(1, Math.max(0, tcp.z - 0.8));
     line.geometry.attributes.position.needsUpdate = true;
     line.computeLineDistances();
   }
+
   return {orb, update};
 }
 
 export async function createScene(canvas) {
   const scene = new Three.Scene();
   const sim = new Three.WebGLRenderer({canvas, antialias: true});
-  sim.setClearColor(0x18181b);
+  sim.setClearColor(0x1b1e24);
   sim.shadowMap.enabled = true;
   sim.shadowMap.type = Three.PCFSoftShadowMap;
   sim.toneMapping = Three.ACESFilmicToneMapping;
-  sim.toneMappingExposure = 1.06;
+  sim.toneMappingExposure = 1.15;
 
   const camera = new Three.PerspectiveCamera(40, 1, 2, 3500);
-  const center = vector(192, 0, 132);
-  const clock = new Three.Clock();
+  const center = vector(155, 0, 155);
   const set = new Three.Group(), robot = new Three.Group();
   const links = Array.from({length: 6}, () => new Three.Group());
   robot.add(...links);
@@ -451,33 +285,33 @@ export async function createScene(canvas) {
   scene.add(set);
 
   const {jaw} = hand(links[5]);
-  const items = targets(scene, links[5]);
-  const cursor = handle(set);
+  const annotations = jointAnnotations(set);
   await buildArm(links);
   studio(set);
 
-  const key = new Three.DirectionalLight(0xfff1dc, 2.35);
-  key.position.set(320, -340, 740);
-  key.target.position.set(200, 0, 40);
+  // High-contrast 3-point studio lighting so the arm silhouette pops cleanly
+  const key = new Three.DirectionalLight(0xfff6ea, 2.5);
+  key.position.set(320, -320, 740);
+  key.target.position.set(160, 0, 60);
   key.castShadow = true;
-  Object.assign(key.shadow.camera, {left: -460, right: 460, bottom: -460, top: 460, near: 20, far: 1500});
+  Object.assign(key.shadow.camera, {left: -450, right: 450, bottom: -450, top: 450, near: 20, far: 1500});
   key.shadow.mapSize.set(2048, 2048);
   key.shadow.normalBias = 0.55;
   key.shadow.bias = -0.00012;
 
-  const fill = new Three.DirectionalLight(0xc9dfff, 1.35);
-  fill.position.set(-140, 380, 260);
-  const rim = new Three.DirectionalLight(0xffe0b2, 0.75);
-  rim.position.set(-280, -240, 420);
-  scene.add(new Three.HemisphereLight(0xf6f6ff, 0x3b3c42, 1.15), key, key.target, fill, rim);
+  const fill = new Three.DirectionalLight(0xd8e8ff, 1.65);
+  fill.position.set(-180, 420, 320);
+  const rim = new Three.DirectionalLight(0xffffff, 1.0);
+  rim.position.set(-300, -220, 460);
+  scene.add(new Three.HemisphereLight(0xffffff, 0x454c5a, 1.35), key, key.target, fill, rim);
 
-  let azimuth = -1.04, elevation = 0.52, aperture = 0.36, resetId;
+  let azimuth = -1.02, elevation = 0.48, aperture = 0.36;
   const tcp = vector();
 
   function orbit(horizontal = 0, vertical = 0) {
     azimuth -= horizontal * 0.007;
     elevation = clamp(elevation + vertical * 0.006, 0.12, 1.46);
-    const distance = Math.max(700, 710 / camera.aspect);
+    const distance = Math.max(580, 600 / camera.aspect);
     camera.position.set(
       Math.cos(azimuth) * Math.cos(elevation),
       Math.sin(azimuth) * Math.cos(elevation),
@@ -499,8 +333,6 @@ export async function createScene(canvas) {
   new ResizeObserver(resize).observe(canvas.parentElement);
 
   function pose(state) {
-    if (resetId !== state.reset) items.reset();
-    resetId = state.reset;
     state.frames.forEach((frame, index) => {
       const joint = links[index + 1];
       joint.matrixAutoUpdate = false;
@@ -510,12 +342,10 @@ export async function createScene(canvas) {
     aperture = clamp((state.ticks[5] - 1361) / (2734 - 1361), 0, 1);
     jaw.rotation.y = -1.5 * aperture;
     tcp.fromArray(state.tcp);
-    cursor.update(tcp);
-    items.update(tcp, aperture, 0);
+    annotations.update(state.frames, tcp);
   }
 
   function render() {
-    items.update(tcp, aperture, Math.min(clock.getDelta(), 0.05));
     sim.render(scene, camera);
   }
 
@@ -534,7 +364,7 @@ export async function createScene(canvas) {
 
   function beginDrag(event) {
     const pointerRay = pointer(event);
-    if (event.button !== 0 || (!pointerRay.intersectObjects([robot, cursor.orb]).length && pointerRay.ray.distanceToPoint(tcp) > 18)) return null;
+    if (event.button !== 0 || (!pointerRay.intersectObjects([robot, annotations.orb]).length && pointerRay.ray.distanceToPoint(tcp) > 18)) return null;
     const direction = camera.getWorldDirection(vector());
     const plane = new Three.Plane().setFromNormalAndCoplanarPoint(direction, tcp);
     const start = pointerRay.ray.intersectPlane(plane, vector());
