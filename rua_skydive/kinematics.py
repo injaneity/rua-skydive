@@ -14,6 +14,11 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+try:
+    from . import _fast_kinematics as _ck
+except ImportError:  # pragma: no cover - pure-Python fallback
+    _ck = None
+
 Vector = NDArray[np.float64]
 Pixel = tuple[float, float]
 HZ = 100
@@ -39,6 +44,15 @@ def _vector(value: ArrayLike, n: int) -> Vector:
 
 
 def pixel(uv: Sequence[float]) -> Pixel:
+    if isinstance(uv, tuple) and len(uv) == 2:
+        u, v = uv[0], uv[1]
+        if (
+            type(u) in (int, float)
+            and type(v) in (int, float)
+            and 0.0 <= u <= 1.0
+            and 0.0 <= v <= 1.0
+        ):
+            return float(u), float(v)
     point = _vector(uv, 2)
     if np.any((point < 0) | (point > 1)):
         raise SafetyError("expected normalized image coordinates")
@@ -101,6 +115,17 @@ class Camera:
                     raise SafetyError("camera transform must be rigid")
             matrix.setflags(write=False)
             object.__setattr__(self, name, matrix)
+        h = np.asarray(self.homography, dtype=float)
+        h_inv = np.linalg.inv(h)
+        h_inv.setflags(write=False)
+        object.__setattr__(self, "_h_flat", tuple(float(x) for x in h.ravel()))
+        object.__setattr__(self, "_h_inv_flat", tuple(float(x) for x in h_inv.ravel()))
+        if self.intrinsics is not None:
+            k_inv = np.linalg.inv(np.asarray(self.intrinsics, dtype=float))
+            k_inv.setflags(write=False)
+            object.__setattr__(self, "_k_inv", k_inv)
+        else:
+            object.__setattr__(self, "_k_inv", None)
 
     def unproject(
         self, uv: Pixel, z_mm: float = Z_FLOOR, *, depth_mm: float | None = None
@@ -111,22 +136,51 @@ class Camera:
                 raise SafetyError("depth requires intrinsics and extrinsics")
             if not math.isfinite(depth_mm) or depth_mm <= 0:
                 raise SafetyError("depth must be positive")
-            ray = np.linalg.solve(np.asarray(self.intrinsics, dtype=float), [u, v, 1.0])
+            ray = self._k_inv @ np.array((u, v, 1.0), dtype=float)
             if ray[2] <= 1e-10:
                 raise SafetyError("invalid depth ray")
             camera_point = ray * (depth_mm / ray[2])
             return _vector((self.camera_to_world @ np.append(camera_point, 1))[:3], 3)
-        x, y, w = self.homography @ np.array([u, v, 1.0])
+        if not math.isfinite(z_mm):
+            raise SafetyError("expected 3 finite values")
+        h0, h1, h2, h3, h4, h5, h6, h7, h8 = self._h_flat
+        w = h6 * u + h7 * v + h8
         if abs(w) < 1e-10:
             raise SafetyError("point on projection horizon")
-        return _vector([x / w, y / w, z_mm], 3)
+        inv_w = 1.0 / w
+        return np.array(
+            ((h0 * u + h1 * v + h2) * inv_w, (h3 * u + h4 * v + h5) * inv_w, float(z_mm)),
+            dtype=float,
+        )
 
     def project(self, xyz_mm: ArrayLike) -> Pixel:
-        x, y, _ = _vector(xyz_mm, 3)
-        u, v, w = np.linalg.solve(np.asarray(self.homography, dtype=float), [x, y, 1])
+        if isinstance(xyz_mm, (tuple, list)) and len(xyz_mm) == 3:
+            x, y, z = xyz_mm[0], xyz_mm[1], xyz_mm[2]
+            if (
+                type(x) in (int, float)
+                and type(y) in (int, float)
+                and type(z) in (int, float)
+                and math.isfinite(x)
+                and math.isfinite(y)
+                and math.isfinite(z)
+            ):
+                x, y = float(x), float(y)
+            else:
+                vec = _vector(xyz_mm, 3)
+                x, y = float(vec[0]), float(vec[1])
+        else:
+            vec = _vector(xyz_mm, 3)
+            x, y = float(vec[0]), float(vec[1])
+        i0, i1, i2, i3, i4, i5, i6, i7, i8 = self._h_inv_flat
+        w = i6 * x + i7 * y + i8
         if abs(w) < 1e-10:
             raise SafetyError("point on projection horizon")
-        return pixel((u / w, v / w))
+        inv_w = 1.0 / w
+        u = (i0 * x + i1 * y + i2) * inv_w
+        v = (i3 * x + i4 * y + i5) * inv_w
+        if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+            raise SafetyError("expected normalized image coordinates")
+        return u, v
 
 
 def _rpy(roll: float, pitch: float, yaw: float) -> Vector:
@@ -163,7 +217,7 @@ for _constant in (LOWER, UPPER, HOME, _ORIGINS, *_FIXED, _TCP, _TOOL_ROTATION):
     _constant.setflags(write=False)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Pose:
     position: Vector
     rotation: Vector
@@ -188,10 +242,21 @@ def _chain(q: Vector) -> tuple[Pose, Vector, Vector]:
 
 
 def forward_pose(joints: ArrayLike) -> Pose:
+    if _ck is not None:
+        try:
+            pos, rot, jaw = _ck.forward_pose(joints)
+            return Pose(pos, rot, jaw)
+        except ValueError as exc:
+            raise SafetyError(str(exc)) from exc
     return _chain(_vector(joints, 6))[0]
 
 
 def forward_kinematics(joints: ArrayLike) -> Vector:
+    if _ck is not None:
+        try:
+            return _ck.forward_kinematics(joints)
+        except ValueError as exc:
+            raise SafetyError(str(exc)) from exc
     return forward_pose(joints).position
 
 
@@ -243,6 +308,15 @@ class Workspace:
         return position
 
     def check_positions(self, positions: ArrayLike) -> None:
+        if isinstance(positions, np.ndarray) and positions.ndim == 1 and positions.shape[0] == 3:
+            x, y, z = float(positions[0]), float(positions[1]), float(positions[2])
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                raise SafetyError("invalid tool position")
+            if z < self.z_floor:
+                raise SafetyError("tool below table clearance")
+            if x * x + y * y + z * z > self.reach_mm * self.reach_mm:
+                raise SafetyError("outside reach sphere")
+            return
         p = np.atleast_2d(np.asarray(positions, dtype=float))
         if p.ndim != 2 or p.shape[1] != 3 or not len(p) or not np.isfinite(p).all():
             raise SafetyError("invalid tool position")
@@ -252,6 +326,25 @@ class Workspace:
             raise SafetyError("outside reach sphere")
 
     def check_joints(self, joints: ArrayLike) -> None:
+        if isinstance(joints, np.ndarray) and joints.ndim == 1 and joints.shape[0] == 6:
+            q0, q1, q2, q3, q4, q5 = (
+                float(joints[0]),
+                float(joints[1]),
+                float(joints[2]),
+                float(joints[3]),
+                float(joints[4]),
+                float(joints[5]),
+            )
+            if not (
+                -1.91986 <= q0 <= 1.91986
+                and -1.74533 <= q1 <= 1.74533
+                and -1.69 <= q2 <= 1.69
+                and -1.65806 <= q3 <= 1.65806
+                and -2.74385 <= q4 <= 2.84121
+                and 0.0 <= q5 <= 1.5
+            ):
+                raise SafetyError("joint travel exceeded")
+            return
         q = np.atleast_2d(np.asarray(joints, dtype=float))
         if q.ndim != 2 or q.shape[1] != 6 or not len(q) or not np.isfinite(q).all():
             raise SafetyError("invalid joint vector")
@@ -276,6 +369,19 @@ def inverse_kinematics(
     Solve TCP position with the wrist roll and jaw retained. A small upward
     margin ensures convergence at a clamped floor never authorizes penetration.
     """
+    if _ck is not None:
+        try:
+            return _ck.inverse_kinematics(
+                target_mm,
+                seed,
+                workspace.z_floor,
+                workspace.reach_mm,
+                tolerance_mm,
+                max_iterations,
+                checkpoint,
+            )
+        except ValueError as exc:
+            raise SafetyError(str(exc)) from exc
     goal = workspace.clamp(target_mm)
     if not math.isfinite(tolerance_mm) or not 0 < tolerance_mm <= 1:
         raise SafetyError("invalid IK tolerance")
@@ -329,7 +435,7 @@ def inverse_kinematics(
     raise SafetyError(f"IK did not converge (closest error {best:.3f} mm)")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Trajectory:
     """Includes the initial sample. All samples are separated by exactly DT."""
 
@@ -359,6 +465,20 @@ def _rates(q: Vector, p: Vector) -> tuple[Vector, tuple[float, float, float, flo
 
 def verify_trajectory(joints: ArrayLike, workspace: Workspace = DEFAULT_WORKSPACE) -> Trajectory:
     """Recompute TCP and finite differences from the actual 100 Hz setpoints."""
+    if _ck is not None:
+        try:
+            q, positions, speeds = _ck.verify_trajectory(
+                joints,
+                workspace.z_floor,
+                workspace.reach_mm,
+                workspace.max_speed,
+                workspace.max_acceleration,
+                workspace.joint_speed,
+                workspace.joint_acceleration,
+            )
+            return Trajectory(q, positions, speeds)
+        except ValueError as exc:
+            raise SafetyError(str(exc)) from exc
     q = np.array(joints, dtype=float, copy=True)
     if q.ndim != 2 or len(q) < 2:
         raise SafetyError("expected at least two samples")
@@ -393,6 +513,22 @@ def minimum_jerk(
     checkpoint: Callable[[], None] | None = None,
 ) -> Trajectory:
     """Time-scale the endpoint-flat quintic to satisfy both sets of limits."""
+    if _ck is not None:
+        try:
+            q, positions, speeds = _ck.minimum_jerk(
+                start,
+                goal,
+                workspace.z_floor,
+                workspace.reach_mm,
+                workspace.max_speed,
+                workspace.max_acceleration,
+                workspace.joint_speed,
+                workspace.joint_acceleration,
+                checkpoint,
+            )
+            return Trajectory(q, positions, speeds)
+        except ValueError as exc:
+            raise SafetyError(str(exc)) from exc
     a, b = _vector(start, 6), _vector(goal, 6)
     workspace.check_joints([a, b])
     delta = b - a

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import re
@@ -41,10 +42,12 @@ Pixels are (u,v) in [0,1], from the top left of the overview, rightward and down
 The first image is the overview. The optional second image is wrist context only.
 Use scene.locate("exact name") only for objects in
 the supplied scene graph. For other visible objects use normalized overview pixels.
-Available calls: scene.list_objects(), scene.locate(name), arm.pick(pixel),
+Available calls: scene.list_objects(), scene.locate(name), scene.list_people(),
+scene.locate_person(name), scene.active_speaker(), arm.pick(pixel),
 arm.place(pixel), arm.slide(source_pixel, destination_pixel), arm.press(pixel),
-arm.look_at(pixel), arm.hold(), arm.home(), arm.has_object(), arm.verify_state(),
-arm.verify_state(holding=True) or arm.verify_state(holding=False).
+arm.look_at(pixel), arm.point_at(pixel), arm.wave_at(pixel),
+arm.nudge(direction, fraction), arm.hold(), arm.home(), arm.has_object(),
+arm.verify_state(), arm.verify_state(holding=True) or arm.verify_state(holding=False).
 Only direct calls, simple assignment, literals, if/else and boolean not are allowed.
 For an ambiguous or unsafe action, output the single word CLARIFY. Never invent
 coordinates. Do not put more than 16 calls in a cell. Verify contact after a grasp."""
@@ -105,6 +108,54 @@ class LocalPlanner:
             raise PlanningError("name one visible object")
         return f"scene.locate({matches[0]!r})"
 
+    @staticmethod
+    def _person_or_speaker(words: str, observation: Observation) -> str:
+        cleaned = re.sub(r"^(?:the|to|at)\s+", "", words.strip()).strip()
+        if cleaned in {
+            "who is talking",
+            "who's talking",
+            "whos talking",
+            "whoever is talking",
+            "who is speaking",
+            "who's speaking",
+            "whoever is speaking",
+            "the speaker",
+            "speaker",
+            "me",
+        }:
+            return "scene.locate_person(scene.active_speaker())"
+        matches = [
+            n for n in observation.people if cleaned == n.lower() or cleaned in n.lower().split()
+        ]
+        if len(matches) != 1:
+            raise PlanningError("name one visible person or speaker")
+        return f"scene.locate_person({matches[0]!r})"
+
+    @staticmethod
+    def _steer_direction(part: str) -> tuple[str, float] | None:
+        cleaned = re.sub(
+            r"^(?:wait|actually|no|move|go|steer|nudge|shift|tilt)\s+", "", part
+        ).strip()
+        small = bool(re.search(r"\b(?:little|bit|slightly|hair|tiny)\b", cleaned))
+        fraction = 0.5 if small else 0.75
+        mapping = {
+            "left": "left",
+            "right": "right",
+            "up": "up",
+            "higher": "up",
+            "down": "down",
+            "lower": "down",
+            "forward": "forward",
+            "closer": "forward",
+            "back": "back",
+            "backward": "back",
+            "further": "back",
+        }
+        for token, direction in mapping.items():
+            if re.search(rf"\b{token}\b", cleaned):
+                return direction, fraction
+        return None
+
     def plan(
         self,
         text: str,
@@ -112,18 +163,59 @@ class LocalPlanner:
         images: dict[str, bytes],
         history: tuple[str, ...],
     ) -> str:
-        words = " ".join(text.lower().strip(" .!?").split()).removeprefix("please ")
+        words = " ".join(text.lower().strip(" .!?").split())
+        words = re.sub(
+            r"^(?:(?:please|wait|actually|no|instead|hey|okay|ok|now)[,\s]+)+", "", words
+        )
+        words = re.sub(r"\s+instead$", "", words)
         parts = re.split(r"\s+(?:and then|then|and)\s+", words)
         lines = []
         for part in parts:
+            part = re.sub(r"^(?:(?:please|wait|actually|no|now)[,\s]+)+", "", part).strip()
+            part = re.sub(r"\s+instead$", "", part).strip()
             if part in {"home", "go home", "return home"}:
                 lines.append("arm.home()")
-            elif part in {"hold", "hold still", "pause"}:
+            elif part in {"hold", "hold still", "hold right there", "pause"}:
                 lines.append("arm.hold()")
             elif part in {"list objects", "what do you see", "what is on the table"}:
                 lines.append("scene.list_objects()")
+            elif part in {
+                "who is talking",
+                "who's talking",
+                "whos talking",
+                "who is speaking",
+                "who's speaking",
+                "recognize who is talking",
+                "recognise who is talking",
+                "recognize who's talking",
+                "recognise who's talking",
+                "recognise whos talking",
+            }:
+                lines.append("scene.active_speaker()")
             elif part in {"what are you holding", "are you holding anything", "verify state"}:
                 lines.append("arm.verify_state()")
+            elif m := re.fullmatch(r"(?:wave at|wave to|say hi to|greet|wave) (.+)", part):
+                target = self._person_or_speaker(m[1], observation)
+                lines.append(f"arm.wave_at({target})")
+            elif m := re.fullmatch(r"(?:point at|point to|point) (.+)", part):
+                try:
+                    target = self._person_or_speaker(m[1], observation)
+                except PlanningError:
+                    try:
+                        target = self._object(m[1], observation)
+                    except PlanningError:
+                        target = str(self._destination(m[1]))
+                lines.append(f"arm.point_at({target})")
+            elif m := re.fullmatch(r"(?:turn to|face|look at) (.+)", part):
+                try:
+                    target = self._person_or_speaker(m[1], observation)
+                    lines.append(f"arm.point_at({target})")
+                except PlanningError:
+                    try:
+                        point = self._object(m[1], observation)
+                    except PlanningError:
+                        point = str(self._destination(m[1]))
+                    lines.append(f"arm.look_at({point})")
             elif m := re.fullmatch(r"(?:place|put|drop)(?: it)? (.+)", part):
                 lines.append(f"arm.place({self._destination(m[1])})")
             elif m := re.fullmatch(r"(move|slide) (.+?) (?:to|onto) (.+)", part):
@@ -133,13 +225,16 @@ class LocalPlanner:
                     lines.append(f"arm.slide({source}, {dest})")
                 else:
                     lines.extend((f"arm.pick({source})", f"arm.place({dest})"))
-            elif m := re.fullmatch(r"(pick up|pick|grab|press|look at) (.+)", part):
-                primitive = {"press": "press", "look at": "look_at"}.get(m[1], "pick")
+            elif m := re.fullmatch(r"(pick up|pick|grab|press) (.+)", part):
+                primitive = "press" if m[1] == "press" else "pick"
                 try:
                     point = self._object(m[2], observation)
                 except PlanningError:
                     point = str(self._destination(m[2]))
                 lines.append(f"arm.{primitive}({point})")
+            elif steer := self._steer_direction(part):
+                direction, fraction = steer
+                lines.append(f"arm.nudge({direction!r}, {fraction})")
             else:
                 raise PlanningError("unknown offline command")
         return "\n".join(lines)
@@ -173,6 +268,8 @@ class TerraPlanner:
             "request": text,
             "holding": observation.holding,
             "scene": observation.objects,
+            "people": observation.people,
+            "active_speaker": observation.active_speaker,
             "load_n": observation.load_n,
         }
         content = [{"type": "input_text", "text": json.dumps(context)}]
@@ -393,6 +490,12 @@ class ClientSession:
         if self._closed:
             return
         if event["type"] == "session.input_transcript.delta":
+            speaker = event.get("speaker")
+            if isinstance(speaker, str) and speaker.strip():
+                setter = getattr(self.bridge.coordinator.backend, "set_speaker", None)
+                if callable(setter):
+                    with contextlib.suppress(ValueError):
+                        setter(speaker)
             if not event["delta"].strip():
                 self._words += event["delta"]
                 return

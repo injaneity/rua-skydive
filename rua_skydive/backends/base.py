@@ -36,6 +36,8 @@ class Observation:
     holding: bool
     load_n: float | None
     objects: dict[str, Pixel]
+    people: dict[str, Pixel] = field(default_factory=dict)
+    active_speaker: str | None = None
 
 
 class Backend(Protocol):

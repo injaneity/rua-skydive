@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from .backends.base import BackendError
-from .kinematics import Pixel, pixel
+from .kinematics import Pixel, forward_kinematics, pixel
 
 if TYPE_CHECKING:
     from .coordinator import Runner
@@ -31,12 +31,38 @@ class Scene:
     def list_objects(self) -> tuple[str, ...]:
         return tuple(sorted(self._runner.observe().objects))
 
+    def locate_person(self, name: str) -> Pixel:
+        people = self._runner.observe().people
+        if name not in people:
+            raise BackendError(f"person not visible: {name}")
+        return pixel(people[name])
+
+    def list_people(self) -> tuple[str, ...]:
+        return tuple(sorted(self._runner.observe().people))
+
+    def active_speaker(self) -> str:
+        speaker = self._runner.observe().active_speaker
+        if not speaker:
+            raise BackendError("no active speaker detected")
+        return speaker
+
 
 class Arm:
     """High-level primitives. Every waypoint passes through the runner's kernel."""
 
     CLEARANCE = 90.0
     CONTACT = 17.0
+    POINT_HEIGHT = 125.0
+    WAVE_HEIGHT = 145.0
+    NUDGE_MAX_MM = 40.0
+    _NUDGE_AXES = {
+        "left": (0.0, 1.0, 0.0),
+        "right": (0.0, -1.0, 0.0),
+        "forward": (1.0, 0.0, 0.0),
+        "back": (-1.0, 0.0, 0.0),
+        "up": (0.0, 0.0, 1.0),
+        "down": (0.0, 0.0, -1.0),
+    }
 
     def __init__(self, runner: Runner):
         self._runner = runner
@@ -104,17 +130,54 @@ class Arm:
         self.look_at(uv)
         self._runner.grip(1.5)
 
+    def point_at(self, uv: Pixel) -> None:
+        if not self.has_object():
+            self._runner.grip(0.0)
+        self._runner.move(uv, self.POINT_HEIGHT)
+        self._runner.hold()
+
+    def wave_at(self, uv: Pixel) -> None:
+        if not self.has_object():
+            self._runner.grip(1.5)
+        u, v = pixel(uv)
+        left = (max(0.05, u - 0.10), v)
+        right = (min(0.95, u + 0.10), v)
+        self._runner.move((u, v), self.WAVE_HEIGHT)
+        for _ in range(2):
+            self._runner.move(left, self.WAVE_HEIGHT)
+            self._runner.move(right, self.WAVE_HEIGHT)
+        self._runner.move((u, v), self.WAVE_HEIGHT)
+        self._runner.hold()
+
+    def nudge(self, direction: str, fraction: float = 0.625) -> None:
+        axis = self._NUDGE_AXES.get(direction.lower())
+        if axis is None:
+            raise BackendError(f"unsupported steering direction: {direction}")
+        if not (0.0 < fraction <= 1.0):
+            raise BackendError("nudge fraction must be in (0, 1]")
+        current = forward_kinematics(self._runner.observe().joints)
+        step = fraction * self.NUDGE_MAX_MM
+        target = current + (axis[0] * step, axis[1] * step, axis[2] * step)
+        self._runner.move_xyz(target)
+        self._runner.hold()
+
 
 # The whitelist is also the static type system. No getattr on model-supplied
 # objects, imports, builtins, Python globals, or dynamically resolved callables.
 _SIGNATURES = {
     "scene.locate": (("str",), "pixel"),
     "scene.list_objects": ((), "names"),
+    "scene.locate_person": (("str",), "pixel"),
+    "scene.list_people": ((), "names"),
+    "scene.active_speaker": ((), "str"),
     "arm.pick": (("pixel",), "void"),
     "arm.place": (("pixel",), "void"),
     "arm.slide": (("pixel", "pixel"), "void"),
     "arm.press": (("pixel",), "void"),
     "arm.look_at": (("pixel",), "void"),
+    "arm.point_at": (("pixel",), "void"),
+    "arm.wave_at": (("pixel",), "void"),
+    "arm.nudge": (("str", "number"), "void"),
     "arm.hold": ((), "void"),
     "arm.home": ((), "void"),
     "arm.has_object": ((), "bool"),
@@ -171,7 +234,9 @@ def _expression_type(node: ast.expr, symbols: dict[str, str]) -> str:
         name = _method(node)
         required, result = _SIGNATURES[name]
         args = tuple(_expression_type(e, symbols) for e in _arguments(node, name))
-        if args != required and not (name == "arm.verify_state" and not args):
+        if args != required and not (
+            (name == "arm.verify_state" and not args) or (name == "arm.nudge" and args == ("str",))
+        ):
             raise InvalidCell(f"{name} expects {required}")
         return result
     raise InvalidCell(f"invalid expression at line {node.lineno}")
@@ -224,11 +289,17 @@ def _dispatch(tree: ast.Module, arm: Arm, scene: Scene, checkpoint: Callable[[],
     methods = {
         "scene.locate": scene.locate,
         "scene.list_objects": scene.list_objects,
+        "scene.locate_person": scene.locate_person,
+        "scene.list_people": scene.list_people,
+        "scene.active_speaker": scene.active_speaker,
         "arm.pick": arm.pick,
         "arm.place": arm.place,
         "arm.slide": arm.slide,
         "arm.press": arm.press,
         "arm.look_at": arm.look_at,
+        "arm.point_at": arm.point_at,
+        "arm.wave_at": arm.wave_at,
+        "arm.nudge": arm.nudge,
         "arm.hold": arm.hold,
         "arm.home": arm.home,
         "arm.has_object": arm.has_object,

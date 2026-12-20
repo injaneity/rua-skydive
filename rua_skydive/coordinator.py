@@ -6,7 +6,7 @@ import json
 import math
 import threading
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +22,7 @@ from .kinematics import (
     Pixel,
     Vector,
     Workspace,
+    _ck,
     forward_kinematics,
     inverse_kinematics,
     minimum_jerk,
@@ -40,7 +41,7 @@ class Interlocked(RuntimeError):
     """A stopped or faulted arm requires an explicit recovery."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Ticket:
     cell: int
     epoch: int
@@ -52,7 +53,7 @@ class Ticket:
         return self.cell, self.epoch, self.revision
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class State:
     epoch: int = 0
     revision: int = 0  # Local interlock generation, distinct from server feedback.
@@ -73,7 +74,7 @@ class State:
     prev_job: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TransitionEvent:
     index: int
     action: str
@@ -82,12 +83,35 @@ class TransitionEvent:
     monotonic_ns: int
 
     def as_dict(self) -> dict:
-        event = asdict(self)
-        if self.action == "Init":
+        s = self.state
+        event: dict[str, object] = {
+            "index": self.index,
+            "state": {
+                "epoch": s.epoch,
+                "revision": s.revision,
+                "issued": s.issued,
+                "pending": s.pending,
+                "active": s.active,
+                "owner_epoch": s.owner_epoch,
+                "owner_revision": s.owner_revision,
+                "job": s.job,
+                "seq": s.seq,
+                "phase": s.phase,
+                "z_mm": s.z_mm,
+                "speed": s.speed,
+                "stop_latch": s.stop_latch,
+                "fault_latch": s.fault_latch,
+                "prev_revision": s.prev_revision,
+                "prev_seq": s.prev_seq,
+                "prev_job": s.prev_job,
+            },
+            "monotonic_ns": self.monotonic_ns,
+        }
+        if self.action != "Init":
             # everystate conform treats an initial observation as unlabelled.
-            del event["action"]
-        if not self.params:
-            del event["params"]
+            event["action"] = self.action
+        if self.params:
+            event["params"] = self.params
         return event
 
 
@@ -131,12 +155,53 @@ class RuaCoordinator:
     def _record(self, action: str, *params: int, **changes: object) -> None:
         # Call only under _lock. History variables are part of the TLA+ state.
         s = self._state
-        self._state = replace(
-            s, prev_revision=s.revision, prev_seq=s.seq, prev_job=s.job, **changes
+        nxt = State(
+            epoch=changes.get("epoch", s.epoch),  # type: ignore[arg-type]
+            revision=changes.get("revision", s.revision),  # type: ignore[arg-type]
+            issued=changes.get("issued", s.issued),  # type: ignore[arg-type]
+            pending=changes.get("pending", s.pending),  # type: ignore[arg-type]
+            active=changes.get("active", s.active),  # type: ignore[arg-type]
+            owner_epoch=changes.get("owner_epoch", s.owner_epoch),  # type: ignore[arg-type]
+            owner_revision=changes.get("owner_revision", s.owner_revision),  # type: ignore[arg-type]
+            job=changes.get("job", s.job),  # type: ignore[arg-type]
+            seq=changes.get("seq", s.seq),  # type: ignore[arg-type]
+            phase=changes.get("phase", s.phase),  # type: ignore[arg-type]
+            z_mm=changes.get("z_mm", s.z_mm),  # type: ignore[arg-type]
+            speed=changes.get("speed", s.speed),  # type: ignore[arg-type]
+            stop_latch=changes.get("stop_latch", s.stop_latch),  # type: ignore[arg-type]
+            fault_latch=changes.get("fault_latch", s.fault_latch),  # type: ignore[arg-type]
+            prev_revision=s.revision,
+            prev_seq=s.seq,
+            prev_job=s.job,
         )
-        self._trace.append(
-            TransitionEvent(len(self._trace), action, params, self._state, time.monotonic_ns())
+        self._state = nxt
+        trace = self._trace
+        trace.append(TransitionEvent(len(trace), action, params, nxt, time.monotonic_ns()))
+
+    def _record_target(self, z: int, speed: int, seq: int) -> None:
+        s = self._state
+        nxt = State(
+            s.epoch,
+            s.revision,
+            s.issued,
+            s.pending,
+            s.active,
+            s.owner_epoch,
+            s.owner_revision,
+            s.job,
+            seq,
+            "moving",
+            z,
+            speed,
+            s.stop_latch,
+            s.fault_latch,
+            s.revision,
+            s.seq,
+            s.job,
         )
+        self._state = nxt
+        trace = self._trace
+        trace.append(TransitionEvent(len(trace), "Target", (z, speed), nxt, time.monotonic_ns()))
 
     def _revoke(self, action: str) -> None:
         s = self._state
@@ -333,33 +398,144 @@ class Runner:
         return observed
 
     def _motion(self, start: Vector, goal: Vector) -> None:
-        path = minimum_jerk(start, goal, self._workspace, checkpoint=self._lease.checkpoint)
-        deadline = time.monotonic() + DT
-        for i in range(1, len(path.joints)):
-            if self._backend.realtime:
-                self._lease.cancelled.wait(max(0, deadline - time.monotonic()))
+        lease = self._lease
+        checkpoint = lease.checkpoint
+        path = minimum_jerk(start, goal, self._workspace, checkpoint=checkpoint)
+        joints = path.joints
+        positions = path.positions
+        speeds = path.speeds
+        n = len(joints)
+        backend = self._backend
+        realtime = backend.realtime
+        coord = self._c
+        lock = coord._lock
+        if (
+            _ck is not None
+            and not realtime
+            and type(backend) is LocalSim
+            and LocalSim.target is type(backend).target
+            and RuaCoordinator._record is type(coord)._record
+        ):
+            with lock, backend._lock:
+                checkpoint()
+                if (
+                    backend._lease is not lease
+                    or backend._blocked
+                    or backend._revision != lease.expected_revision
+                ):
+                    raise BackendError("inactive simulated lease")
+                if coord._state.seq != backend._seq or coord._state.seq + (n - 1) > 2**32 - 1:
+                    raise BackendError("out-of-order input")
+                held = backend._held
+                if held is not None:
+                    # Validate clearance against all other tabletop objects for every sample.
+                    gx, gy, gz = (
+                        float(backend._grasp_offset[0]),
+                        float(backend._grasp_offset[1]),
+                        float(backend._grasp_offset[2]),
+                    )
+                    others = tuple(
+                        (
+                            other.name,
+                            other.x_mm,
+                            other.y_mm,
+                            other.z_mm,
+                            other.height_mm,
+                            (held.width_mm + other.width_mm) * 0.5,
+                        )
+                        for other in backend.objects.values()
+                        if other is not held
+                    )
+                    px = positions[1:, 0].tolist()
+                    py = positions[1:, 1].tolist()
+                    pz = positions[1:, 2].tolist()
+                    held_h = held.height_mm
+                    for xi, yi, zi in zip(px, py, pz, strict=True):
+                        ox, oy = xi + gx, yi + gy
+                        bottom = zi + gz
+                        if bottom < 0.0:
+                            bottom = 0.0
+                        for oname, tx, ty, tz, th, min_gap in others:
+                            if bottom >= tz + th or bottom + held_h <= tz:
+                                continue
+                            if (ox - tx) * (ox - tx) + (oy - ty) * (oy - ty) < min_gap * min_gap:
+                                raise BackendError(f"carried object overlaps {oname}")
+                new_state, completed, cancelled = _ck.step_motion_local(
+                    joints,
+                    positions,
+                    speeds,
+                    State,
+                    TransitionEvent,
+                    coord._state,
+                    coord._trace,
+                    lease.cancelled,
+                    backend._button_specs,
+                    backend._pressed,
+                    backend._record_tcp,
+                    backend.tcp_history,
+                )
+                coord._state = new_state
+                if completed > 0:
+                    backend._seq += completed
+                    backend.ticks += completed
+                    backend._q = joints[completed]
+                    backend._xyz = positions[completed]
+                    if held is not None:
+                        backend._cached_objects = None
+                        final_x = float(backend._xyz[0]) + float(backend._grasp_offset[0])
+                        final_y = float(backend._xyz[1]) + float(backend._grasp_offset[1])
+                        final_z = float(backend._xyz[2]) + float(backend._grasp_offset[2])
+                        held.x_mm = final_x
+                        held.y_mm = final_y
+                        held.z_mm = final_z if final_z > 0.0 else 0.0
+                        opening = float(backend._q[5]) * 40.0
+                        if opening > held.width_mm + 2.0:
+                            held.z_mm = 0.0
+                            backend._held = None
+                        else:
+                            if not backend._q.flags.writeable:
+                                backend._q = backend._q.copy()
+                            backend._q[5] = held.width_mm / 40.0
+                if cancelled:
+                    raise Preempted(f"cell {lease.cell} was preempted")
+            checkpoint()
+            backend.arrive(lease, positions[-1])
+            checkpoint()
+            return
+        target_fn = backend.target
+        record_target = coord._record_target
+        floor = math.floor
+        ceil = math.ceil
+        deadline = time.monotonic() + DT if realtime else 0.0
+        for i in range(1, n):
+            if realtime:
+                lease.cancelled.wait(max(0.0, deadline - time.monotonic()))
                 # A late dispatch never causes a burst of catch-up targets.
                 deadline = time.monotonic() + DT
-            with self._c._lock:
-                self._lease.checkpoint()
-                seq = self._c._state.seq + 1
-            xyz = path.positions[i]
-            self._backend.target(self._lease, seq, path.joints[i], xyz)
-            with self._c._lock:
-                self._lease.checkpoint()
-                z, speed = math.floor(xyz[2]), math.ceil(path.speeds[i])
-                self._c._record("Target", z, speed, seq=seq, phase="moving", z_mm=z, speed=speed)
-        self._lease.checkpoint()
-        self._backend.arrive(self._lease, path.positions[-1])
-        self._lease.checkpoint()
+            with lock:
+                checkpoint()
+                seq = coord._state.seq + 1
+            xyz = positions[i]
+            target_fn(lease, seq, joints[i], xyz)
+            with lock:
+                checkpoint()
+                z = floor(float(xyz[2]))
+                sp = ceil(float(speeds[i]))
+                record_target(z, sp, seq)
+        checkpoint()
+        backend.arrive(lease, positions[-1])
+        checkpoint()
 
-    def move(self, uv: Pixel, z_mm: float) -> None:
-        target = self._backend.camera.unproject(uv, z_mm)
+    def move_xyz(self, target: Vector) -> None:
         start = self.observe().joints
         goal = inverse_kinematics(
             target, start, workspace=self._workspace, checkpoint=self._lease.checkpoint
         )
         self._motion(start, goal)
+
+    def move(self, uv: Pixel, z_mm: float) -> None:
+        target = self._backend.camera.unproject(uv, z_mm)
+        self.move_xyz(target)
 
     def home(self) -> None:
         start = self.observe().joints
