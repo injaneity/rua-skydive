@@ -222,8 +222,38 @@ class SO101Controller:
             return {'connected': False, 'unplugged': True, 'torque_enabled': None, 'error': 'Arm unplugged'}
         return self._fail(error)
 
+    def _gentle_lower(self):
+        if not (self._ser and self._ser.is_open):
+            return
+        try:
+            saved_ticket = self._ticket
+            self._ticket = threading.Event()
+            if not self._torque():
+                return
+            self.torque_enabled = True
+            cur = self._positions()
+            if cur[2] < 1200:
+                return
+            rest = dict(self.start_pos) if self.start_pos else {
+                1: cur[1], 2: 1030, 3: 3100, 4: 2770, 5: LEVEL_ROLL, 6: cur[6],
+            }
+            if cur[2] > 1420:
+                self._move({**rest, 1: cur[1], 2: 1420, 3: 2700, 4: 2450, 5: LEVEL_ROLL}, 1.1, margin=10, speed=500)
+            self._move(rest, 1.3, margin=0, speed=450)
+            time.sleep(0.2)
+        except Exception:
+            pass
+        finally:
+            self._ticket = saved_ticket
+
     def _fail(self, error):
         self.fault = str(error)
+        if self._ser and self._ser.is_open:
+            try:
+                if self.torque_enabled:
+                    self._gentle_lower()
+            except Exception:
+                pass
         self.torque_enabled = None
         if self._ser and self._ser.is_open:
             try:
@@ -447,11 +477,9 @@ class SO101Controller:
             self._ticket = threading.Event()
             try:
                 self._open()
-                if self.torque_enabled and self.start_pos and not self.fault:
-                    if self._read(2, POSITION, 2) > 1450:
-                        self._move({**self.start_pos, 2: 1450, 3: 2700, 5: LEVEL_ROLL}, 1.1)
-                    self._move(self.start_pos, 1.3)
-                    time.sleep(0.2)
+                if self.torque_enabled or self._torque():
+                    self.torque_enabled = True
+                    self._gentle_lower()
                 self._release()
                 state = self._snapshot()
                 if state["is_lifted"] or state["torque_enabled"]:

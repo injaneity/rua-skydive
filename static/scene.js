@@ -158,7 +158,7 @@ function targets(scene) {
   function update(tcp, aperture, elapsed) {
     if (held && aperture > 0.32) held = null;
     if (!held && previous > 0.18 && aperture <= 0.18) {
-      held = objects.find(item => item.mesh.position.distanceTo(tcp) < 35);
+      held = objects.find(item => item.mesh.position.distanceTo(tcp) < 48);
     }
     previous = aperture;
     for (const item of objects) {
@@ -266,7 +266,7 @@ export async function createScene(canvas, overlay, video) {
     orbit();
     const nativeAspect = video.videoWidth / video.videoHeight || 4/3;
     overlayCamera.aspect = overlay.clientWidth / overlay.clientHeight;
-    const halfHeight = wrist ? Math.tan(50*Math.PI/180) / Math.hypot(nativeAspect,1) : Math.tan(26*Math.PI/180);
+    const halfHeight = wrist ? Math.tan(37*Math.PI/180) / Math.hypot(nativeAspect,1) : Math.tan(26*Math.PI/180);
     overlayCamera.fov = 360 / Math.PI * Math.atan(halfHeight * Math.min(1, nativeAspect / overlayCamera.aspect));
     overlayCamera.updateProjectionMatrix();
   }
@@ -299,7 +299,7 @@ export async function createScene(canvas, overlay, video) {
       board.updateWorldMatrix(true,false);
       lens.set(0,0,14).applyMatrix4(board.matrixWorld);
       forward.set(0,0,1).transformDirection(board.matrixWorld);
-      overlayCamera.up.set(1,0,0).transformDirection(board.matrixWorld);
+      overlayCamera.up.set(0,1,0).transformDirection(board.matrixWorld);
       overlayCamera.position.copy(lens);
       overlayCamera.lookAt(forward.add(lens));
     }
@@ -330,7 +330,7 @@ export async function createScene(canvas, overlay, video) {
       const offset = move.shiftKey ? direction.clone().multiplyScalar((top-move.clientY)*scale)
         : pointer(move).ray.intersectPlane(plane,vector()).sub(start);
       const target = offset.add(origin).clampScalar(-600,600);
-      target.z = Math.max(21,target.z);
+      target.z = Math.max(42,target.z);
       return target.toArray();
     };
   }

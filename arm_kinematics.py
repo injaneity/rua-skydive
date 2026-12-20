@@ -6,7 +6,7 @@ from robot_controller import LEVEL_ROLL, SERVO_IDS
 
 
 HZ = 60
-FLOOR = 65.0
+FLOOR = 42.0
 RAD_PER_TICK = math.tau / 4096
 READY = (2047, 1820, 2060, 2000, LEVEL_ROLL, 1850)
 ELEVATED = (2047, 1780, 1940, 1920, LEVEL_ROLL, 1850)
@@ -15,6 +15,7 @@ REST = (2038, 1011, 3103, 2793, 2140, 1856)
 LIMITS = ((788, 3306), (866, 3228), (952, 3143), (882, 3213), (133, 3962), (1361, 2734))
 SLEW = np.array([10, 9, 10, 12, 16, 22])
 LIFT_SLEW = np.array([10, 8, 10, 10, 14, 18])
+WRIST_ROLL_OFFSET = math.pi / 2
 
 
 def _rpy(roll, pitch, yaw):
@@ -34,6 +35,7 @@ _TCP = np.array([-0.777061, 0.848136, -106.683131])
 
 def chain(ticks):
     angles = (np.asarray(ticks[:5], dtype=float) - 2047) * RAD_PER_TICK
+    angles[4] += WRIST_ROLL_OFFSET
     origin, rotation = np.zeros(3), np.eye(3)
     frames = np.empty((5, 3, 4))
     for index, angle in enumerate(angles):

@@ -92,7 +92,7 @@ class Teleop:
         if self.ticket.is_set():
             raise MotionCancelled()
         if not sample['connected'] and not sample.get('unplugged'):
-            raise RuntimeError('Hardware fault')
+            raise RuntimeError(f"Hardware fault: {sample.get('error', 'unknown')}")
         if check:
             self.next_check = now + 0.2
         if self.connected != sample['connected']:
@@ -118,9 +118,9 @@ class Teleop:
 
     async def tick(self):
         now = time.monotonic()
-        if now - self.last_contact > 0.25:
+        if now - self.last_contact > 0.35:
             self.clear_input()
-        if self.powered and (now - self.last_contact > 1 or now - self.last_input > 60):
+        if self.powered and (now - self.last_contact > 3.0 or now - self.last_input > 300):
             self.stop('teleop_timeout')
         if self.ticket.is_set():
             if self.park:
