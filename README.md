@@ -1,4 +1,4 @@
-# rua-skydive — Lean SO-101 Live Voice + Code Mode
+# rua-skydive · SO-101 teleoperation and voice control
 
 Full-screen voice control for an **SO-101 6-DOF robot arm** (Feetech STS3215 servos over USB serial) with wrist and laptop camera views:
 
@@ -6,7 +6,28 @@ Full-screen voice control for an **SO-101 6-DOF robot arm** (Feetech STS3215 ser
 - **Code Mode:** `gpt-6.2-astra` uses `ultrafast`, low reasoning effort and `store: false` over a persistent Responses WebSocket with HTTP fallback. The first tool call is required. A transport retry resends model input, not a robot command.
 - **Hardware:** `robot_controller.py` talks to the Feetech bus (`/dev/cu.usbmodem*` at 1 Mbps) with joint limits and voltage monitoring. Recognized stop, cancel, freeze and park signal cancellation without waiting for the coder. Physical parking takes time and ends with torque readback.
 
-## Quick Start
+## Direct 3D control
+
+Run `uv run python live_robot_server.py` once, then open **http://127.0.0.1:8787/sim**. No API key or model call is needed for direct control. The existing voice UI stays at `/`. Only one controller can own the arm at a time. Close the simulation tab before starting a voice session or using the command endpoints.
+
+Without the arm, the left tile and camera overlay work in simulation. Plugging in a supported, resting arm replaces the preview pose with encoder readings and clears preview inputs. **The next movement input enables torque and lifts the arm.** Keep the workspace clear. Use `P` or `Esc` to park and verify the status before handling the arm. A powered disconnect or bus fault requires a safety check, not automatic resumption.
+
+| Input | Effect |
+| --- | --- |
+| `W` / `S`, `A` / `D`, `Q` / `E` | Forward / back, left / right, down / up |
+| Drag the arm or gold point, `Shift` + drag | Move in the view plane, move in depth |
+| Right drag or drag empty space | Orbit the simulation view |
+| Up / down, left / right arrows | Wrist pitch, roll |
+| `Z` / `X`, space, wheel | Close / open, swap jaw target, adjust jaw |
+| `R`, `P` / `Esc` | Return to ready and reset objects, park and release torque |
+
+The 50 mm grid and the AR overlay share the same virtual objects. Close near an object to carry it. Open to drop it. Click the video to cycle available cameras. The wrist view uses the nominal Hebbian camera mount and a nominal 100° diagonal lens, not measured optical calibration. Other webcams use a fixed studio view. Simulated grasps and the 20 mm IK tool-point floor do not establish physical clearance or detect collisions.
+
+The status latency measures the host serial write, not motor response or video delay. The controller targets 60 Hz while powered and reads idle positions at 25 Hz. A six-servo SyncWrite occupies 56 bytes. At 1 Mbps with 8N1 framing, transmission alone takes 0.56 ms.
+
+`static/arm.bin` contains transformed, repacked stock arm meshes from [TheRobotStudio/SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100/tree/a758567c3978dfeefe282ede0500085a48fe8f78) via [Hebbian Robotics](https://github.com/Hebbian-Robotics/so101/tree/dfd1deb6ba3b7d46221fa8da1982f84b1ecddbaa/setup/assets/robot/so101). The jaws and camera are procedural. See the [stock mesh license](static/SO-101-LICENSE.txt) and [Three.js r170 license](static/THREE-LICENSE.txt).
+
+## Voice setup
 
 Requires Python 3.11+, `uv`, Node.js 22+, and `OPENAI_API_KEY` or `OPENAI_API_KEY_FILE` pointing to a local key file:
 

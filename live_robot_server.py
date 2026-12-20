@@ -18,6 +18,7 @@ import websockets
 from moonshine_voice_input import VoiceInput
 from robot_controller import SO101Controller, MotionCancelled, RIGHT_SIGN, UP_SIGN, LEVEL_ROLL
 from run_log import RunLog, WRITERS, local_images
+from teleop import Teleop
 
 HERE = Path(__file__).resolve().parent
 SECRET_KEY_FILE = Path(os.environ["OPENAI_API_KEY_FILE"]) if os.environ.get("OPENAI_API_KEY_FILE") else None
@@ -297,7 +298,11 @@ class ResponsesWSClient:
 
 class LiveRobotApp:
     def __init__(self):
-        self.api_key = load_api_key()
+        try:
+            self.api_key = load_api_key()
+        except (OSError, RuntimeError):
+            self.api_key = None
+        self.teleop: Teleop | None = None
         self.robot = SO101Controller()
         self.repl = NodeJSRepl(f"http://127.0.0.1:{PORT}/internal/robot")
         self.responses = ResponsesWSClient(self.api_key)
@@ -382,7 +387,8 @@ class LiveRobotApp:
         return bool(task and not task.done())
 
     def _blocked(self) -> bool:
-        return self._closing or self._park_failed or self.robot.fault is not None or bool(self._park_task and not self._park_task.done())
+        return (self.teleop is not None or self._closing or self._park_failed or self.robot.fault is not None
+                or bool(self._park_task and not self._park_task.done()))
 
     def _expire_cell(self) -> None:
         if self._cell:
@@ -399,6 +405,8 @@ class LiveRobotApp:
             self.active_cook_task.cancel(reason)
 
     def _request_park(self, reason="stop", transcript="") -> asyncio.Task:
+        if self.teleop:
+            self.teleop.cancel()
         run = self._ensure_run()
         self._preempt(reason, transcript)
         new = self._park_task is None or self._park_task.done()
@@ -406,23 +414,27 @@ class LiveRobotApp:
         if new:
             self._park_task = asyncio.create_task(self._park())
             self._close_when_idle(self._park_task)
+        if self.teleop:
+            self.teleop.park = self._park_task
         return self._park_task
 
     async def _park(self) -> dict[str, Any]:
         run = self.run
         try:
             state = await asyncio.to_thread(self.robot.stop_and_park)
-            self._park_failed = not state.get("connected") or state.get("torque_enabled") is not False or state.get("is_lifted") is not False
+            verified = state.get('connected') and state.get('torque_enabled') is False and state.get('is_lifted') is False
+            self._park_failed = not verified and not state.get('unplugged')
         except Exception as exc:
+            verified = False
             self._park_failed = True
             state = {"error": str(exc)}
         self._positions = state.get("positions")
-        run.after("park.result", ok=not self._park_failed, state=state)
-        text = "Park not confirmed. Check the arm." if self._park_failed else "Parked. Torque disabled."
+        run.after("park.result", ok=verified, state=state)
+        text = "Parked. Torque disabled." if verified else "Park not confirmed. Check the arm."
         print(f"[stop] {text}", flush=True)
         await self.broadcast_ui("robot_state", state)
         await self.broadcast_ui("cook_status", {"running": False, "summary": text})
-        return {"ok": not self._park_failed, "state": state}
+        return {"ok": bool(verified), "state": state}
 
     def _check_epoch(self, epoch: int) -> None:
         if epoch != self.epoch or self._blocked():
@@ -660,6 +672,17 @@ class LiveRobotApp:
     async def handle_worklet(self, request: web.Request) -> web.Response:
         return web.FileResponse(HERE / "audio-worklet.js", headers={"Cache-Control": "no-cache"})
 
+    async def handle_teleop(self, request: web.Request) -> web.WebSocketResponse:
+        if request.headers.get('Origin') != f'http://{request.host}':
+            raise web.HTTPForbidden()
+        if self.voice.socket is not None or self.active_session_id or self._blocked() or self._busy() or self.robot.torque_enabled:
+            raise web.HTTPConflict(text='Arm unavailable')
+        session = self.teleop = Teleop(self)
+        try:
+            return await session.listen(request)
+        finally:
+            self.teleop = None
+
     async def handle_cook(self, request: web.Request) -> web.Response:
         epoch = self.epoch
         body = await request.json()
@@ -668,6 +691,8 @@ class LiveRobotApp:
             return web.json_response({"ok": False, "error": "A request is required"}, status=400)
         if not body.get("read_only") and STOP_WORD.search(prompt):
             return await self.handle_stop(request, "prompt_stop_word", prompt)
+        if not self.api_key:
+            raise web.HTTPServiceUnavailable(text='Voice and model control not configured')
         if self.voice.socket is not None or epoch != self.epoch or self._busy() or self._blocked():
             return web.json_response({"ok": False, "error": "Robot busy or inhibited"}, status=409)
         task = self._start_cook(prompt, read_only=bool(body.get("read_only")))
@@ -716,7 +741,8 @@ class LiveRobotApp:
 
     async def handle_robot_state(self, request: web.Request) -> web.Response:
         state = await self._observe(self.robot.state)
-        return web.json_response(state)
+        return web.json_response({**state, 'busy': bool(self._busy() or self.teleop or self.voice.socket is not None
+                                                       or self._park_task and not self._park_task.done())})
 
     async def handle_internal_robot(self, request: web.Request) -> web.Response:
         cell = self._cell
@@ -795,9 +821,10 @@ async def local_only(request, handler):
 
 async def create_app() -> web.Application:
     ctrl = LiveRobotApp()
-    await ctrl.voice.start()
+    if ctrl.api_key:
+        await ctrl.voice.start()
     await ctrl.repl.start()
-    warm_task = asyncio.create_task(ctrl.responses.warm_up())
+    warm_task = asyncio.create_task(ctrl.responses.warm_up() if ctrl.api_key else asyncio.sleep(0))
     monitor_task = asyncio.create_task(ctrl.monitor())
 
     app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[local_only])
@@ -805,8 +832,16 @@ async def create_app() -> web.Application:
     app["warm_task"] = warm_task
 
     app.router.add_get("/", ctrl.handle_index)
+    async def sim_asset(request):
+        filename = 'sim.html' if request.path == '/sim' else request.path[1:]
+        return web.FileResponse(HERE / filename, headers={'Cache-Control': 'no-cache'})
+
+    for path in ('/sim', '/static/three.module.min.js', '/static/arm.bin', '/static/scene.js', '/static/controls.js'):
+        app.router.add_get(path, sim_asset)
+    app.router.add_get('/ws/teleop', ctrl.handle_teleop)
     app.router.add_get("/audio-worklet.js", ctrl.handle_worklet)
-    app.router.add_get("/ws/media", ctrl.voice.listen)
+    if ctrl.api_key:
+        app.router.add_get("/ws/media", ctrl.voice.listen)
     app.router.add_post("/api/cook", ctrl.handle_cook)
     app.router.add_post("/api/repl", ctrl.handle_repl)
     app.router.add_post("/api/stop", ctrl.handle_stop)
@@ -819,6 +854,8 @@ async def create_app() -> web.Application:
         park = ctrl._request_park("shutdown")
         warm_task.cancel()
         monitor_task.cancel()
+        if ctrl.teleop:
+            await ctrl.teleop.socket.close(code=1001)
         await ctrl.voice.close()
         await asyncio.gather(park, warm_task, monitor_task, *([ctrl.active_cook_task] if ctrl.active_cook_task else []),
                              return_exceptions=True)

@@ -6,6 +6,11 @@ import time
 
 import serial
 
+try:
+    from termios import error as TerminalError
+except ImportError:
+    TerminalError = OSError
+
 BAUD = 1_000_000
 TICKS_PER_DEG = 4096 / 360
 RIGHT_SIGN = int(os.environ.get("SO101_RIGHT_SIGN", "1"))
@@ -20,6 +25,7 @@ JOINT_NAMES = dict(zip(SERVO_IDS, ("shoulder_pan", "shoulder_lift", "elbow_flex"
 NAME_TO_ID = {name: sid for sid, name in JOINT_NAMES.items()}
 NAME_TO_ID.update({str(sid): sid for sid in SERVO_IDS})
 INST_PING, INST_READ, INST_WRITE = 1, 2, 3
+INST_SYNC_WRITE, BROADCAST = 0x83, 0xFE
 LIMITS, TORQUE, ACCEL, GOAL, GOAL_TIME = 9, 40, 41, 42, 44
 POSITION, VOLTAGE, TEMPERATURE = 56, 62, 63
 MIN_VOLTAGE = 4.2
@@ -29,10 +35,16 @@ class MotionCancelled(Exception):
     pass
 
 
+class ArmUnplugged(OSError):
+    pass
+
+
 def find_so101_port():
     if port := os.getenv("SO101_PORT"):
         return port
     ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    if not ports:
+        raise ArmUnplugged('Arm unplugged')
     if len(ports) != 1:
         raise RuntimeError("Expected one SO-101 serial port. Set SO101_PORT explicitly.")
     return ports[0]
@@ -68,6 +80,17 @@ def pack_u16(value):
     return max(0, min(4095, round(value))).to_bytes(2, "little")
 
 
+def goal_bytes(position, speed, acc):
+    if not 1 <= speed <= 4095 or not 1 <= acc <= 254:
+        raise ValueError('Expected explicit servo speed and acceleration')
+    return bytes([acc]) + pack_u16(position) + b'\0\0' + pack_u16(speed)
+
+
+def sync_packet(positions, speed=2800, acc=150):
+    data = b''.join(bytes([sid]) + goal_bytes(positions[sid], speed, acc) for sid in SERVO_IDS)
+    return build_packet(BROADCAST, INST_SYNC_WRITE, bytes([ACCEL, 7]) + data)
+
+
 class SO101Controller:
     def __init__(self, port=None):
         self.port = port
@@ -79,6 +102,7 @@ class SO101Controller:
         self.start_pos = None
         self.torque_enabled = None
         self.fault = None
+        self._voltage = None
 
     def cancel(self, ticket):
         with self._tx:
@@ -123,13 +147,18 @@ class SO101Controller:
     def _check_voltage(self):
         minimum = min(self._read(sid, VOLTAGE) for sid in SERVO_IDS) / 10
         if minimum < MIN_VOLTAGE:
+            minimum = min(self._read(sid, VOLTAGE) for sid in SERVO_IDS) / 10
+        if minimum < MIN_VOLTAGE:
             raise OSError(f"Low voltage: {minimum:.1f} V")
+        self._voltage = minimum
         return minimum
 
     def _open(self):
         if self._ser and self._ser.is_open:
             return
         self.port = self.port or find_so101_port()
+        if self._missing():
+            raise ArmUnplugged('Arm unplugged')
         self._ser = serial.Serial(self.port, BAUD, timeout=0.02, write_timeout=0.05, exclusive=True)
         time.sleep(0.05)
         self.limits = {}
@@ -173,8 +202,21 @@ class SO101Controller:
 
     def _disconnect(self):
         if self._ser:
-            self._ser.close()
-            self._ser = None
+            port, self._ser = self._ser, None
+            port.close()
+
+    def _missing(self):
+        return bool(self.port and self.port.startswith(('/dev/cu.usbmodem', '/dev/tty.usbmodem')) and not os.path.exists(self.port))
+
+    def _bus_error(self, error):
+        if not self.fault and not self.torque_enabled and not self.start_pos and (isinstance(error, ArmUnplugged) or self._missing()):
+            try:
+                self._disconnect()
+            except (OSError, TerminalError):
+                pass
+            self.torque_enabled = None
+            return {'connected': False, 'unplugged': True, 'torque_enabled': None, 'error': 'Arm unplugged'}
+        return self._fail(error)
 
     def _fail(self, error):
         self.fault = str(error)
@@ -186,7 +228,7 @@ class SO101Controller:
                 self.fault += f"; {exc}"
         try:
             self._disconnect()
-        except OSError as exc:
+        except (OSError, TerminalError) as exc:
             self.fault += f"; {exc}"
         return {"connected": False, "torque_enabled": self.torque_enabled, "error": self.fault}
 
@@ -197,8 +239,42 @@ class SO101Controller:
             try:
                 self._open()
                 return self._snapshot()
-            except (OSError, RuntimeError) as exc:
-                return self._fail(exc)
+            except (OSError, RuntimeError, TerminalError) as exc:
+                return self._bus_error(exc)
+
+    def _sync_write(self, target):
+        if not self.torque_enabled or self.fault:
+            raise RuntimeError('Stream inhibited')
+        packet = sync_packet(self._resolve_pose(target))
+        with self._tx:
+            self._check_cancel()
+            start = time.perf_counter_ns()
+            if self._ser.write(packet) != len(packet):
+                raise OSError('Short sync write')
+            return round((time.perf_counter_ns() - start) / 1e6, 3)
+
+    def teleop_sample(self, ticket, target=None, *, wake=False, check=False):
+        with self._lock:
+            self._ticket = ticket
+            self._check_cancel()
+            if self.fault:
+                raise RuntimeError(self.fault)
+            if (wake or target is not None) and not (self._ser and self._ser.is_open):
+                raise MotionCancelled('Arm connection changed')
+            try:
+                self._open()
+                if check or wake or self._voltage is None:
+                    self._check_power()
+                if wake and not self.torque_enabled:
+                    if self._read(2, POSITION, 2) >= 1400:
+                        raise ValueError('Support arm at rest before lifting')
+                    self._enable()
+                elapsed = self._sync_write(target) if target is not None else None
+                positions = self._positions()
+                return {'connected': True, 'torque_enabled': self.torque_enabled, 'min_voltage': self._voltage,
+                        'ticks': list(positions.values()), 'limits': list(self.limits.values()), 'write_ms': elapsed}
+            except (OSError, RuntimeError, TerminalError) as exc:
+                return self._bus_error(exc)
 
     def monitor(self):
         with self._lock:
@@ -222,7 +298,7 @@ class SO101Controller:
         return resolved
 
     def _goal(self, sid, position, speed, acc):
-        self._exchange(sid, ACCEL, bytes([acc]) + pack_u16(position) + b"\0\0" + pack_u16(speed))
+        self._exchange(sid, ACCEL, goal_bytes(position, speed, acc))
 
     def _enable(self):
         self._check_power()
@@ -231,7 +307,7 @@ class SO101Controller:
         self.start_pos = self._positions()
         if self.start_pos[2] >= 1400:
             raise ValueError("Start with the arm supported in its resting pose")
-        for sid, position in self.start_pos.items():
+        for sid, position in self._resolve_pose(self.start_pos).items():
             self._goal(sid, position, 450, 20)
         time.sleep(0.03)
         try:
@@ -246,6 +322,8 @@ class SO101Controller:
         time.sleep(0.08)
 
     def _move(self, pose, duration, margin=40, speed=900):
+        if not 1 <= speed <= 4095:
+            raise ValueError('Expected explicit servo speed')
         target = self._resolve_pose(pose, margin)
         duration = max(0.05, min(6.0, float(duration)))
         self._enable()
@@ -259,6 +337,8 @@ class SO101Controller:
             alpha = (1 - math.cos(math.pi * step / steps)) / 2
             for sid, goal in target.items():
                 position = current[sid] + (goal - current[sid]) * alpha
+                low, high = self.limits[sid]
+                position = max(low + margin, min(high - margin, position))
                 self._exchange(sid, GOAL, pack_u16(position))
             if step % 8 == 0:
                 self._check_voltage()
@@ -350,8 +430,8 @@ class SO101Controller:
                 elif method != "state":
                     actions[method](**args)
                 return self._snapshot()
-            except (OSError, RuntimeError) as exc:
-                return self._fail(exc)
+            except (OSError, RuntimeError, TerminalError) as exc:
+                return self._bus_error(exc)
 
     def stop_and_park(self):
         with self._lock:
@@ -360,8 +440,8 @@ class SO101Controller:
                 self._open()
                 if self.torque_enabled and self.start_pos and not self.fault:
                     if self._read(2, POSITION, 2) > 1450:
-                        self._move({**self.start_pos, 2: 1450, 3: 2700, 5: 2047}, 1.1, 10)
-                    self._move(self.start_pos, 1.3, 0)
+                        self._move({**self.start_pos, 2: 1450, 3: 2700, 5: LEVEL_ROLL}, 1.1)
+                    self._move(self.start_pos, 1.3)
                     time.sleep(0.2)
                 self._release()
                 state = self._snapshot()
@@ -371,7 +451,7 @@ class SO101Controller:
                 self.start_pos = None
                 return state
             except Exception as exc:
-                return self._fail(exc)
+                return self._bus_error(exc)
 
     def close(self):
         with self._lock:

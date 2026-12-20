@@ -1,0 +1,212 @@
+import asyncio
+import json
+import math
+import threading
+import time
+
+from aiohttp import WSMsgType, web
+
+from arm_kinematics import HZ, Motion, REST, chain
+from robot_controller import MotionCancelled
+
+
+KEYS = {'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'KeyZ', 'KeyX',
+        'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'}
+
+
+class Teleop:
+    def __init__(self, ctrl):
+        self.ctrl = ctrl
+        self.socket = web.WebSocketResponse(heartbeat=2, compress=False, max_msg_size=1024)
+        self.ticket = threading.Event()
+        self.epoch = 0
+        self.connected = None
+        self.powered = False
+        self.sample = {}
+        self.motion = Motion()
+        self.last_contact = self.last_input = time.monotonic()
+        self.next_probe = self.next_check = 0
+        self.reset_count = 0
+        self.sim_parked = False
+        self.park = None
+        self.support_required = False
+        self.clear_input()
+
+    def clear_input(self):
+        self.keys = set()
+        self.tap = set()
+        self.drag = None
+        self.reset = False
+        self.grip = None
+
+    def cancel(self):
+        self.ctrl.robot.cancel(self.ticket)
+        self.clear_input()
+
+    def stop(self, reason):
+        self.cancel()
+        if self.connected or self.ctrl.robot.torque_enabled or self.ctrl.robot.fault:
+            if self.park is None:
+                self.park = self.ctrl._request_park(reason)
+        else:
+            self.motion = Motion(REST)
+            self.sim_parked = True
+
+    def receive(self, message):
+        if not isinstance(message, dict):
+            raise ValueError('Invalid teleop packet')
+        if message.get('park') is True:
+            self.stop('teleop_park')
+            return
+        if self.ticket.is_set() or self.connected is None or self.support_required or message.get('epoch') != self.epoch:
+            return
+        keys, drag, grip = message.get('keys', []), message.get('drag'), message.get('grip')
+        if not isinstance(keys, list) or not all(isinstance(key, str) and key in KEYS for key in keys):
+            raise ValueError('Invalid keyboard state')
+        if drag is not None and not (isinstance(drag, list) and len(drag) == 3 and all(
+                type(value) in (float, int) and math.isfinite(value) and abs(value) <= 1000 for value in drag)):
+            raise ValueError('Invalid drag target')
+        if grip is not None and not (type(grip) in (int, float) and 0 <= grip <= 1):
+            raise ValueError('Invalid jaw target')
+        self.tap.update(set(keys) - self.keys)
+        self.keys, self.drag = set(keys), drag
+        self.reset |= message.get('reset') is True
+        if grip is not None:
+            self.grip = grip
+        self.last_contact = time.monotonic()
+        if self.moving():
+            self.last_input = self.last_contact
+
+    def moving(self):
+        return bool(self.keys or self.tap or self.drag is not None or self.reset or self.grip is not None)
+
+    async def read(self, target=None, wake=False):
+        now = time.monotonic()
+        check = now >= self.next_check or self.connected is not True
+        sample = await asyncio.to_thread(self.ctrl.robot.teleop_sample, self.ticket, target, wake=wake, check=check)
+        if self.ticket.is_set():
+            raise MotionCancelled()
+        if not sample['connected'] and not sample.get('unplugged'):
+            raise RuntimeError('Hardware fault')
+        if check:
+            self.next_check = now + 0.2
+        if self.connected != sample['connected']:
+            self.epoch += 1
+            self.clear_input()
+            self.connected = sample['connected']
+            self.support_required = False
+            self.sim_parked = False
+            self.motion = Motion(sample['ticks'], sample['limits']) if self.connected else Motion()
+        self.sample = sample
+        self.powered = bool(sample.get('torque_enabled'))
+        self.next_probe = now + 0.75
+
+    async def publish(self, phase):
+        ticks = self.sample['ticks'] if self.connected else list(self.motion.target.values())
+        tcp, frames = chain(ticks)
+        await asyncio.wait_for(self.socket.send_json({
+            'epoch': self.epoch, 'phase': phase, 'reset': self.reset_count, 'ticks': ticks,
+            'tcp': tcp.round(5).tolist(), 'frames': frames.reshape(5, 12).round(7).tolist(),
+            'write_ms': self.sample.get('write_ms'), 'voltage': self.sample.get('min_voltage'),
+            'torque': self.powered, 'connected': self.connected,
+        }), timeout=0.3)
+
+    async def tick(self):
+        now = time.monotonic()
+        if now - self.last_contact > 0.25:
+            self.clear_input()
+        if self.powered and (now - self.last_contact > 1 or now - self.last_input > 60):
+            self.stop('teleop_timeout')
+        if self.ticket.is_set():
+            if self.park:
+                await self.publish('parking')
+                result = await asyncio.shield(self.park)
+                if not result['ok'] and not result['state'].get('unplugged'):
+                    raise RuntimeError('Park not confirmed')
+                self.park = None
+                self.powered = False
+                self.connected = None
+            if self.ctrl._closing:
+                return
+            self.ticket = threading.Event()
+            self.epoch += 1
+        if self.connected is None or (not self.connected and now >= self.next_probe):
+            await self.read()
+        if self.connected and not self.powered:
+            if not self.moving() or self.sample['ticks'][1] >= 1400:
+                self.clear_input()
+                await self.read()
+                if self.connected:
+                    support = self.sample['ticks'][1] >= 1400
+                    if support != self.support_required:
+                        self.epoch += 1
+                        self.clear_input()
+                        self.support_required = support
+                    await self.publish('support' if support else 'parked')
+                    return
+            else:
+                await self.read(wake=True)
+                if self.powered:
+                    self.motion = Motion(self.sample['ticks'], self.sample['limits'])
+                    self.motion.reset(lift=True)
+        if self.sim_parked and self.moving():
+            self.motion.reset(lift=True)
+            self.sim_parked = False
+        if self.reset:
+            if not self.motion.path:
+                self.motion.reset(lift=self.motion.ticks[1] < 1400 and not self.connected)
+            self.reset_count += 1
+            self.reset = False
+        if self.grip is not None:
+            self.motion.grip = self.motion.low[5] + self.grip * (self.motion.high[5] - self.motion.low[5])
+            self.grip = None
+        self.motion.step(self.keys | self.tap, self.drag)
+        self.tap.clear()
+        if self.powered:
+            await self.read(self.motion.target)
+        await self.publish(('lifting' if self.motion.path else 'live') if self.powered else 'sim')
+
+    async def stream(self):
+        deadline = time.monotonic()
+        try:
+            while not self.socket.closed and not self.ctrl._closing:
+                try:
+                    await self.tick()
+                except MotionCancelled:
+                    if not self.ticket.is_set():
+                        raise
+                period = 1 / (25 if self.connected and not self.powered else HZ)
+                deadline = max(deadline + period, time.monotonic())
+                await asyncio.sleep(deadline - time.monotonic())
+        except (ConnectionError, asyncio.TimeoutError):
+            self.stop('teleop_connection_lost')
+        except Exception as error:
+            self.stop('teleop_failure')
+            print(f'[teleop] {error}', flush=True)
+            if not self.socket.closed:
+                await self.socket.send_json({'phase': 'fault'})
+        finally:
+            await self.socket.close()
+
+    async def listen(self, request):
+        task = None
+        try:
+            await self.socket.prepare(request)
+            if self.ctrl._closing or self.ticket.is_set():
+                return self.socket
+            task = asyncio.create_task(self.stream())
+            async for incoming in self.socket:
+                if incoming.type != WSMsgType.TEXT:
+                    break
+                try:
+                    self.receive(json.loads(incoming.data))
+                except (ValueError, OverflowError, RecursionError):
+                    break
+        finally:
+            if task:
+                self.stop('teleop_disconnect')
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                if self.park:
+                    await asyncio.shield(self.park)
+        return self.socket

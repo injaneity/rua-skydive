@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>SO-101 · Sim + AR</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root {
+      --edge:12px; --rex-workspace:#111113; --rex-tile:#18181b; --rex-radius-tile:10px;
+      --rex-border:rgba(255,255,255,.07); --rex-active:rgba(255,255,255,.18);
+      --rex-glass-soft:rgba(28,28,31,.82); --rex-radius-pill:8px;
+      --rex-ink:#f4f4f6; --rex-muted:rgba(255,255,255,.56); --rex-subtle:rgba(255,255,255,.38);
+      --rex-accent:#e6c384;
+      font: 12px Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color:var(--rex-ink); background:var(--rex-workspace);
+    }
+    * { box-sizing:border-box }
+    body { margin:0; overflow:hidden; user-select:none; overscroll-behavior:none }
+    main { height:100dvh; padding:var(--edge); display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--edge) }
+    section { position:relative; min-height:0; overflow:hidden; border:1px solid var(--rex-border);
+      border-radius:var(--rex-radius-tile); background:var(--rex-tile) }
+    section:active { border-color:var(--rex-active) }
+    canvas,video { display:block; position:absolute; inset:0; width:100%; height:100%; object-fit:cover }
+    #arm { cursor:grab; touch-action:none }
+    #arm:active { cursor:grabbing }
+    #overlay { pointer-events:none }
+    #camera { background:radial-gradient(ellipse at 45% 57%, #303034 0, var(--rex-tile) 68%) }
+    #status,footer { position:absolute; display:flex; align-items:center; gap:9px; padding:9px 12px;
+      border-radius:var(--rex-radius-pill); border:1px solid rgba(255,255,255,.12); pointer-events:none;
+      background:var(--rex-glass-soft); backdrop-filter:blur(28px) saturate(180%); -webkit-backdrop-filter:blur(28px) saturate(180%);
+      box-shadow:0 4px 16px #0002 }
+    #status { top:14px; left:14px; font-variant-numeric:tabular-nums; max-width:calc(100% - 28px) }
+    #status::before { content:''; width:6px; height:6px; flex:none; border-radius:50%; background:var(--rex-accent); box-shadow:0 0 9px #e6c38460 }
+    #status[data-phase=fault]::before { background:#f48b79 }
+    footer { bottom:26px; left:50%; transform:translateX(-50%); width:max-content; max-width:calc(100% - 56px);
+      flex-wrap:wrap; justify-content:center; gap:8px 15px; font-size:11px; color:var(--rex-muted) }
+    span { white-space:nowrap }
+    kbd { display:inline-block; font-weight:500; font-size:10px; font-family:inherit; line-height:16px; color:var(--rex-ink);
+      padding:0 4px; border:1px solid var(--rex-active); background:#ffffff08; border-radius:4px; margin-right:3px }
+    @media (max-width:760px) { footer { gap:5px 9px; padding:6px 8px; font-size:10px } #status { font-size:10px; padding:7px } }
+  </style>
+</head>
+<body>
+  <main>
+    <section aria-label="SO-101 simulation">
+      <canvas id="arm" aria-label="Drag the arm or gold tool point. Drag the floor to orbit."></canvas>
+      <div id="status" role="status">Connecting</div>
+    </section>
+    <section id="camera" aria-label="Camera with augmented objects">
+      <video muted autoplay playsinline disablepictureinpicture></video>
+      <canvas id="overlay" aria-hidden="true"></canvas>
+    </section>
+  </main>
+  <footer aria-label="Key guide">
+    <span><kbd>W A S D</kbd> Move</span><span><kbd>Q E</kbd> Down / up</span>
+    <span><kbd>↑ ↓</kbd> Pitch</span><span><kbd>← →</kbd> Roll</span>
+    <span><kbd>Z X</kbd> Close / open</span><span><kbd>Shift</kbd> Drag depth</span>
+    <span><kbd>R</kbd> Ready</span><span><kbd>P</kbd><kbd>Esc</kbd> Park</span>
+  </footer>
+  <script type="module" src="/static/controls.js"></script>
+</body>
+</html>

@@ -1,0 +1,199 @@
+import {createScene} from './scene.js';
+
+const canvas = document.querySelector('#arm');
+const overlay = document.querySelector('#overlay');
+const video = document.querySelector('video');
+const status = document.querySelector('#status');
+const motionKeys = new Set(['KeyW','KeyA','KeyS','KeyD','KeyQ','KeyE','KeyZ','KeyX',
+  'ArrowUp','ArrowDown','ArrowLeft','ArrowRight']);
+const keys = new Set();
+let scene, socket, state, gesture, drag, grip, reconnect, cameraBusy = false, leaving = false;
+
+function show(phase, message) {
+  if (status.textContent !== message) status.textContent = message;
+  if (status.dataset.phase !== phase) status.dataset.phase = phase;
+}
+
+function send(extra = {}) {
+  if (socket?.readyState !== WebSocket.OPEN || !state || state.phase === 'fault') return;
+  if (!extra.park && socket.bufferedAmount > 1024) return;
+  socket.send(JSON.stringify({epoch:state.epoch, keys:[...keys], drag, ...extra}));
+}
+
+function release() {
+  keys.clear();
+  gesture = drag = grip = null;
+}
+
+function park() {
+  release();
+  send({park:true});
+}
+
+function connect() {
+  if (leaving || document.hidden) return;
+  socket = new WebSocket(`ws://${location.host}/ws/teleop`);
+  socket.onmessage = event => {
+    const next = JSON.parse(event.data);
+    if (state?.epoch !== next.epoch || next.phase === 'parking') release();
+    state = next;
+    if (state.phase === 'fault') {
+      show('fault', 'Stopped · Check arm and power');
+      return;
+    }
+    scene.pose(state);
+    const labels = {
+      live:`Live · ${(state.write_ms ?? 0).toFixed(1)} ms · ${state.voltage?.toFixed(1)} V`,
+      parked:'Parked · Press WASD or drag arm', support:'Torque off · Support arm at rest',
+      sim:'Sim only · Arm unplugged', lifting:'Moving to ready', parking:'Parking',
+    };
+    show(state.phase, labels[state.phase]);
+  };
+  socket.onclose = () => {
+    release();
+    if (leaving || state?.phase === 'fault') return;
+    show('offline', 'Arm unavailable · Reconnecting');
+    state = null;
+    reconnect = setTimeout(connect,2000);
+  };
+}
+
+function key(event) {
+  const {code} = event;
+  if (!motionKeys.has(code) && !['KeyR','KeyP','Escape','Space'].includes(code)) return;
+  const pressed = event.type === 'keydown';
+  if (pressed && (event.metaKey || event.ctrlKey || event.altKey || document.hidden)) return;
+  event.preventDefault();
+  if (event.repeat || !state) return;
+  if (motionKeys.has(code)) {
+    if (pressed) keys.add(code);
+    else keys.delete(code);
+    if (code === 'KeyZ' || code === 'KeyX') grip = null;
+    send();
+  } else if (pressed) {
+    if (code === 'KeyR') {
+      release();
+      send({reset:true});
+    } else if (code === 'Space') {
+      grip = (grip ?? aperture()) > .18 ? 0 : 1;
+      send({grip});
+    } else park();
+  }
+}
+
+const aperture = () => ((state.ticks?.[5] ?? 1850)-1401)/(2694-1401);
+const isWrist = device => /shunccm|1bcf[:\s-]+2281/i.test(device.label);
+const cameras = async () => (await navigator.mediaDevices.enumerateDevices()).filter(device => device.kind === 'videoinput');
+const stopCamera = () => video.srcObject?.getTracks().forEach(track => track.stop());
+
+async function camera(cycle = false) {
+  if (!navigator.mediaDevices || cameraBusy || leaving) return;
+  cameraBusy = true;
+  const current = video.srcObject?.getVideoTracks()[0];
+  const stream = deviceId => navigator.mediaDevices.getUserMedia({audio:false,video:{
+    deviceId:deviceId ? {exact:deviceId} : undefined, width:{ideal:640}, height:{ideal:480}, frameRate:{ideal:15, max:15},
+  }});
+  try {
+    let devices = await cameras();
+    if (!devices.some(device => device.label)) {
+      const probe = await stream();
+      try { devices = await cameras(); }
+      finally { probe.getTracks().forEach(track => track.stop()); }
+    }
+    devices.sort((first,second) => Number(isWrist(second)) - Number(isWrist(first)));
+    if (cycle && current) {
+      const index = devices.findIndex(device => device.deviceId === current.getSettings().deviceId);
+      devices.push(...devices.splice(0,index+1));
+    }
+    for (const device of devices) {
+      if (leaving) break;
+      if (current?.readyState === 'live' && device.deviceId === current.getSettings().deviceId) return;
+      let next;
+      try { next = await stream(device.deviceId); }
+      catch { continue; }
+      if (leaving) { next.getTracks().forEach(track => track.stop()); return; }
+      stopCamera();
+      const track = next.getVideoTracks()[0];
+      track.onended = () => {
+        if (video.srcObject !== next) return;
+        video.srcObject = null;
+        scene.viewpoint(false);
+        camera();
+      };
+      video.srcObject = next;
+      scene.viewpoint(isWrist(track));
+      await video.play();
+      return;
+    }
+  } catch {
+    if (!current) scene.viewpoint(false);
+  } finally {
+    cameraBusy = false;
+  }
+}
+
+function bind() {
+  window.addEventListener('keydown',key);
+  window.addEventListener('keyup',key);
+  window.addEventListener('blur', () => { release(); send(); });
+  canvas.addEventListener('contextmenu',event => event.preventDefault());
+  canvas.addEventListener('pointerdown',event => {
+    if (!event.isPrimary || !state || ![0,2].includes(event.button)) return;
+    canvas.setPointerCapture(event.pointerId);
+    gesture = {id:event.pointerId, move:scene.beginDrag(event), left:event.clientX, top:event.clientY};
+  });
+  canvas.addEventListener('pointermove',event => {
+    if (gesture?.id !== event.pointerId) return;
+    if (gesture.move) {
+      drag = gesture.move(event);
+      send();
+    } else {
+      scene.orbit(event.clientX - gesture.left,event.clientY - gesture.top);
+      gesture.left = event.clientX;
+      gesture.top = event.clientY;
+    }
+  });
+  canvas.addEventListener('lostpointercapture',event => {
+    if (gesture?.id !== event.pointerId) return;
+    gesture = drag = null;
+    send();
+  });
+  canvas.addEventListener('wheel',event => {
+    if (!state || event.ctrlKey) return;
+    event.preventDefault();
+    grip = Math.max(0,Math.min(1,(grip ?? aperture()) - Math.sign(event.deltaY) * .1));
+    send({grip});
+  },{passive:false});
+  video.addEventListener('click',() => camera(true));
+  navigator.mediaDevices?.addEventListener('devicechange',() => camera());
+  setInterval(() => { if (!document.hidden) send(); },100);
+  document.addEventListener('visibilitychange',() => {
+    if (document.hidden) {
+      if (state?.connected) park();
+      else { release(); send(); }
+    } else if (!socket || socket.readyState === WebSocket.CLOSED) {
+      clearTimeout(reconnect);
+      connect();
+    }
+  });
+  window.addEventListener('pagehide',() => {
+    leaving = true;
+    clearTimeout(reconnect);
+    park();
+    socket?.close();
+    stopCamera();
+  });
+  window.addEventListener('pageshow',event => {
+    if (event.persisted) location.reload();
+  });
+}
+
+try {
+  scene = await createScene(canvas,overlay,video);
+  bind();
+  connect();
+  camera();
+} catch (error) {
+  show('fault','3D unavailable · Check WebGL');
+  console.error(error);
+}
