@@ -29,6 +29,7 @@ INST_SYNC_WRITE, BROADCAST = 0x83, 0xFE
 LIMITS, TORQUE, ACCEL, GOAL, GOAL_TIME = 9, 40, 41, 42, 44
 POSITION, VOLTAGE, TEMPERATURE = 56, 62, 63
 MIN_VOLTAGE = 4.2
+FAST_VOLTAGE = 4.8
 
 
 class MotionCancelled(Exception):
@@ -237,9 +238,18 @@ class SO101Controller:
             rest = dict(self.start_pos) if self.start_pos else {
                 1: cur[1], 2: 1030, 3: 3100, 4: 2770, 5: LEVEL_ROLL, 6: cur[6],
             }
+            normal = not self.fault and self.start_pos and self._check_voltage() >= FAST_VOLTAGE
             if cur[2] > 1420:
-                self._move({**rest, 1: cur[1], 2: 1420, 3: 2700, 4: 2450, 5: LEVEL_ROLL}, 1.1, margin=10, speed=500)
-            self._move(rest, 1.3, margin=0, speed=450)
+                fold = {**rest, 1: cur[1], 2: 1420, 3: 2700, 4: 2450, 5: LEVEL_ROLL}
+                duration = max(0.74, max(abs(cur[sid] - fold[sid]) for sid in SERVO_IDS) / 1000)
+                self._move(fold, duration if normal else 1.1, margin=10, speed=1050 if normal else 500)
+                normal = normal and self._check_voltage() >= FAST_VOLTAGE
+            if normal:
+                cur = self._positions()
+                duration = max(0.54, max(abs(cur[sid] - rest[sid]) for sid in SERVO_IDS) / 1000)
+                self._move(rest, duration, margin=0, speed=950)
+            else:
+                self._move(rest, 1.3, margin=0, speed=450)
             time.sleep(0.2)
         except Exception:
             pass
@@ -299,6 +309,8 @@ class SO101Controller:
                 self._open()
                 if check or wake or self._voltage is None:
                     self._check_power()
+                if self._voltage < FAST_VOLTAGE:
+                    speed, acc = (650, 18) if margin < 40 else (1800, 60)
                 if wake and not self.torque_enabled:
                     if self._read(2, POSITION, 2) >= 1400:
                         raise ValueError('Support arm at rest before lifting')

@@ -10,22 +10,25 @@ Full-screen voice control for an **SO-101 6-DOF robot arm** (Feetech STS3215 ser
 
 Run `uv run python live_robot_server.py` once, then open **http://127.0.0.1:8787/sim**. No API key or model call is needed for direct control. The existing voice UI stays at `/`. Only one controller can own the arm at a time. Close the simulation tab before starting a voice session or using the command endpoints.
 
-Without the arm, the left tile and camera overlay work in simulation. Plugging in a supported, resting arm replaces the preview pose with encoder readings and clears preview inputs. **The next movement input enables torque and lifts the arm.** Keep the workspace clear. Use `P` or `Esc` to park and verify the status before handling the arm. A powered disconnect or bus fault requires a safety check, not automatic resumption.
+Follow-me view pairs a 3D arm with the laptop camera. Without a connected arm, controls move only the simulation. Connecting a supported, resting arm replaces the preview pose with encoder readings and clears preview inputs. **A movement key can enable torque and lift the arm.** Keep the workspace clear. The joint tracks and canvas gestures for moving the arm are disabled while parked or lifting. Use `P` or `Esc` to park and verify the status before handling the arm. During a fault or reconnect, those keys explicitly request a park and safety check through `/api/stop`.
 
 | Input | Effect |
 | --- | --- |
 | `W` / `S`, `A` / `D`, `Q` / `E` | Forward / back, left / right, down / up |
-| Drag the arm or gold point, `Shift` + drag | Move in the view plane, move in depth |
-| Right drag or drag empty space | Orbit the simulation view |
+| `Shift` + movement key | Take a larger step on a single tap |
+| Click or drag a joint track | Move one joint toward an absolute target. The arrow shows the requested value during travel. |
+| Left-drag anywhere on the canvas, `Shift` + drag | Move the tool in the view plane, move in depth |
+| Right-drag | Rotate the view without moving the arm |
 | Up / down, left / right arrows | Wrist pitch, roll |
 | `Z` / `X`, space, wheel | Close / open, swap jaw target, adjust jaw |
-| `R`, `P` / `Esc` | Return to ready and reset objects, park and release torque |
+| `M` | Switch between Follow-me and camera-only views |
+| `U`, `R`, `P` / `Esc` | Elevate, return to ready, park and release torque |
 
-The 50 mm grid and the AR overlay share the same virtual objects. Close near an object to carry it. Open to drop it. Click the video to cycle available cameras. The wrist view uses the nominal Hebbian camera mount and a nominal 100° diagonal lens, not measured optical calibration. Other webcams use a fixed studio view. Simulated grasps and the 20 mm IK tool-point floor do not establish physical clearance or detect collisions.
+The 50 mm grid and dashed line show the nominal tool position. Reach is horizontal distance from the base origin. Height is relative to that origin, not a measured tabletop. The display follows commanded positions while powered and encoder readings while parked. Confirm actual clearance in the camera. The 42 mm tool-point floor for manual motion does not detect collisions, including contact by the jaws or camera. The lift and park sequences use separate waypoints.
 
-The status latency measures the host serial write, not motor response or video delay. The controller targets 60 Hz while powered and reads idle positions at 25 Hz. A six-servo SyncWrite occupies 56 bytes. At 1 Mbps with 8N1 framing, transmission alone takes 0.56 ms.
+The status latency measures the host serial write, not motor response or video delay. New commands wake the idle loop; continuous motion targets 60 Hz, and unpowered tracking targets 25 Hz. The faster profile requires a lifted arm and at least 4.8 V on the last power check. A confirmed reading below 4.2 V triggers a fault. Sampling cannot guarantee a voltage floor under load. A six-servo SyncWrite occupies 56 bytes. At 1 Mbps with 8N1 framing, transmission alone takes 0.56 ms.
 
-`static/arm.bin` contains transformed, repacked stock arm meshes from [TheRobotStudio/SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100/tree/a758567c3978dfeefe282ede0500085a48fe8f78) via [Hebbian Robotics](https://github.com/Hebbian-Robotics/so101/tree/dfd1deb6ba3b7d46221fa8da1982f84b1ecddbaa/setup/assets/robot/so101). The jaws and camera are procedural. See the [stock mesh license](static/SO-101-LICENSE.txt) and [Three.js r170 license](static/THREE-LICENSE.txt).
+`static/arm.bin` contains transformed and simplified [TheRobotStudio/SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100/tree/a758567c3978dfeefe282ede0500085a48fe8f78) meshes, including the fixed and moving jaws, in [Hebbian Robotics](https://github.com/Hebbian-Robotics/so101/tree/dfd1deb6ba3b7d46221fa8da1982f84b1ecddbaa/setup/assets/robot/so101) link frames. The grip pads, joint caps and wrist camera are procedural approximations. See the [stock mesh license](static/SO-101-LICENSE.txt) and [Three.js r170 license](static/THREE-LICENSE.txt).
 
 ## Voice setup
 

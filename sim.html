@@ -16,10 +16,11 @@
       color:var(--rex-ink); background:var(--rex-workspace);
     }
     * { box-sizing:border-box }
-    body { margin:0; overflow:hidden; user-select:none; overscroll-behavior:none }
-    main { height:100dvh; padding:var(--edge); display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--edge) }
-    body.camera-only main { grid-template-columns:1fr }
-    body.camera-only #simTile { display:none }
+    body { margin:0; overflow:hidden; user-select:none; overscroll-behavior:none; display:flex; flex-direction:column;
+      height:100dvh; padding:var(--edge); gap:var(--edge); font-variant-numeric:tabular-nums }
+    main { flex:1; min-height:0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--edge) }
+    .camera-only main { grid-template-columns:1fr }
+    .camera-only #simTile,.camera-only #tracks,.camera-only #metrics,.camera-only .view-control { display:none }
     section { position:relative; min-height:0; overflow:hidden; border:1px solid var(--rex-border);
       border-radius:var(--rex-radius-tile); background:var(--rex-tile) }
     section:active { border-color:var(--rex-active) }
@@ -27,43 +28,72 @@
     canvas,video { display:block; position:absolute; inset:0; width:100%; height:100%; object-fit:cover }
     #arm { cursor:grab; touch-action:none }
     #arm:active { cursor:grabbing }
-    #status,footer { position:fixed; z-index:4; display:flex; align-items:center; gap:9px; padding:8px 12px;
+    header, #status, footer, #metrics { display:flex; align-items:center; gap:9px; pointer-events:none }
+    header { padding:2px 5px; justify-content:space-between; flex-wrap:wrap }
+    #metrics { gap:20px; color:var(--rex-muted) }
+    b { color:var(--rex-ink); font-weight:550 }
+    #metrics b { margin-left:4px }
+    .camera-only header,.camera-only footer { position:fixed; z-index:4; padding:8px 12px;
       border-radius:var(--rex-radius-pill); border:1px solid rgba(255,255,255,.12); pointer-events:none;
       background:var(--rex-glass-soft); backdrop-filter:blur(28px) saturate(180%); -webkit-backdrop-filter:blur(28px) saturate(180%);
       box-shadow:0 4px 16px #0003 }
-    #status { top:26px; left:26px; font-variant-numeric:tabular-nums; max-width:calc(100% - 52px) }
+    .camera-only header { top:26px; left:26px; max-width:calc(100% - 52px) }
+    .camera-only footer { bottom:24px; left:50%; transform:translateX(-50%); width:max-content; max-width:calc(100% - 48px) }
     #status::before { content:''; width:6px; height:6px; flex:none; border-radius:50%; background:var(--rex-accent); box-shadow:0 0 9px #e6c38460 }
     #status[data-phase=fault]::before { background:#f48b79 }
-    footer { bottom:24px; left:50%; transform:translateX(-50%); width:max-content; max-width:calc(100% - 48px);
-      flex-wrap:wrap; justify-content:center; gap:7px 14px; font-size:11px; color:var(--rex-muted) }
+    footer { flex-wrap:wrap; justify-content:center; gap:6px 14px; font-size:11px; color:#c3c3cc }
+    #tracks { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:10px 24px; padding:11px 16px;
+      border-radius:var(--rex-radius-tile); background:var(--rex-tile); border:1px solid var(--rex-border) }
+    label { display:grid; grid-template-columns:auto auto; align-items:center; color:#dedee5; font-weight:500 }
+    label b, label small:last-child { text-align:right }
+    label small { font-size:10px; color:#aaaab5 }
+    input { grid-column:span 2; margin:0; height:22px; width:100%; accent-color:var(--joint); cursor:pointer; touch-action:none;
+      appearance:none; background:linear-gradient(#51515a,#51515a) center / 100% 4px no-repeat }
+    input::-webkit-slider-thumb { appearance:none; width:14px; height:14px; background:var(--joint); border-radius:50%; box-shadow:0 0 0 2px #18181b }
+    input::-moz-range-thumb { width:14px; height:14px; background:var(--joint); border-radius:50%; border:2px solid #18181b }
+    input:focus-visible { outline:1px solid var(--joint) }
+    input:disabled { cursor:not-allowed; opacity:0.58 }
     span { white-space:nowrap }
     .jdot { display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:4px; vertical-align:middle }
     kbd { display:inline-block; font-weight:500; font-size:10px; font-family:inherit; line-height:16px; color:var(--rex-ink);
       padding:0 4px; border:1px solid var(--rex-active); background:#ffffff08; border-radius:4px; margin-right:3px }
+    @media (max-width:840px) {
+      #tracks { grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px 15px; padding:8px 10px }
+      header { font-size:11px; gap:4px }
+      #metrics { gap:10px }
+    }
     @media (max-width:760px) {
+      :root { --edge:7px }
       main { grid-template-columns:1fr; grid-template-rows:repeat(2,minmax(0,1fr)) }
       body.camera-only main { grid-template-rows:1fr }
-      footer { gap:5px 9px; padding:6px 8px; font-size:10px }
-      #status { font-size:10px; padding:7px }
+      footer { gap:3px 8px; font-size:10px }
+      label { font-size:11px }
     }
   </style>
 </head>
 <body>
+  <header>
+    <div id="status" role="status">Connecting</div>
+    <div id="metrics"><span id="hint"></span><span>Reach <b id="reach">—</b></span><span>Height <b id="height">—</b></span></div>
+  </header>
   <main>
     <section id="simTile" aria-label="SO-101 3D simulation">
-      <canvas id="arm" aria-label="Drag the arm or gold tool point. Drag the floor to orbit."></canvas>
+      <canvas id="arm" aria-label="Drag to move the tool. Shift-drag for depth. Right-drag to rotate view."></canvas>
     </section>
     <section id="camera" aria-label="Laptop camera feed">
       <video id="laptopVideo" muted autoplay playsinline disablepictureinpicture></video>
     </section>
   </main>
-  <div id="status" role="status">Connecting</div>
+  <div id="tracks" role="group" aria-label="Joint targets"></div>
   <footer aria-label="Key guide">
     <span><kbd>W S</kbd> Arm reach</span>
     <span><i class="jdot" style="background:#f59e0b"></i><kbd>A D</kbd> Shoulder</span>
-    <span><i class="jdot" style="background:#38bdf8"></i><kbd>Q E</kbd> Elbow</span>
-    <span><i class="jdot" style="background:#a78bfa"></i><kbd>↑ ↓</kbd><kbd>← →</kbd> Wrist</span>
-    <span><i class="jdot" style="background:#34d399"></i><kbd>Z X</kbd> Claw</span>
+    <span><i class="jdot" style="background:#0ea5e9"></i><kbd>Q E</kbd> Elbow height</span>
+    <span><i class="jdot" style="background:#7c3aed"></i><kbd>↑ ↓</kbd><kbd>← →</kbd> Wrist</span>
+    <span><i class="jdot" style="background:#10b981"></i><kbd>Z X</kbd> Claw</span>
+    <span><kbd>Shift</kbd> Larger step</span>
+    <span class="view-control"><kbd>Drag</kbd> Move tool</span>
+    <span class="view-control"><kbd>Right-drag</kbd> Rotate view</span>
     <span><kbd>M</kbd> Switch view</span><span><kbd>U</kbd> Elevate</span>
     <span><kbd>R</kbd> Ready</span><span><kbd>P</kbd><kbd>Esc</kbd> Park</span>
   </footer>

@@ -7,7 +7,7 @@ import time
 from aiohttp import WSMsgType, web
 
 from arm_kinematics import HZ, Motion, REST, chain
-from robot_controller import MotionCancelled
+from robot_controller import FAST_VOLTAGE, MotionCancelled
 
 
 KEYS = {'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'KeyZ', 'KeyX',
@@ -19,6 +19,7 @@ class Teleop:
         self.ctrl = ctrl
         self.socket = web.WebSocketResponse(heartbeat=2, compress=False, max_msg_size=1024)
         self.ticket = threading.Event()
+        self.input_event = asyncio.Event()
         self.epoch = 0
         self.connected = None
         self.powered = False
@@ -39,10 +40,16 @@ class Teleop:
         self.reset = False
         self.elevate = False
         self.grip = None
+        self.joint = None
+
+    def can_target(self):
+        return (not self.motion.path and not self.sim_parked and not self.support_required
+                and (self.connected is False or self.powered) and not self.ticket.is_set())
 
     def cancel(self):
         self.ctrl.robot.cancel(self.ticket)
         self.clear_input()
+        self.input_event.set()
 
     def stop(self, reason):
         self.cancel()
@@ -61,6 +68,11 @@ class Teleop:
             return
         if self.ticket.is_set() or self.connected is None or self.support_required or message.get('epoch') != self.epoch:
             return
+        if message.get('clear') is True:
+            self.clear_input()
+            self.motion.grip = None
+            self.input_event.set()
+            return
         keys, drag, grip = message.get('keys', []), message.get('drag'), message.get('grip')
         if not isinstance(keys, list) or not all(isinstance(key, str) and key in KEYS for key in keys):
             raise ValueError('Invalid keyboard state')
@@ -69,14 +81,30 @@ class Teleop:
             raise ValueError('Invalid drag target')
         if grip is not None and not (type(grip) in (int, float) and 0 <= grip <= 1):
             raise ValueError('Invalid jaw target')
+        joint = message.get('joint')
+        if joint is not None:
+            if not (isinstance(joint, list) and len(joint) == 2 and all(type(item) is int for item in joint)
+                    and 0 <= joint[0] < 6
+                    and self.motion.track_low[joint[0]] <= joint[1] <= self.motion.track_high[joint[0]]):
+                raise ValueError('Invalid joint target')
+            if not self.can_target():
+                return
+            self.tap_until.clear()
+            self.grip = self.motion.grip = None
+            self.joint = joint
         now = time.monotonic()
+        if (set(keys) != self.keys or drag != self.drag or joint is not None or grip is not None
+                or message.get('reset') is True or message.get('elevate') is True):
+            self.input_event.set()
         for added in set(keys) - self.keys:
-            self.tap_until[added] = now + 0.12
+            self.tap_until[added] = now + (0.22 if message.get('coarse') is True else 0.075)
         self.keys, self.drag = set(keys), drag
         self.reset |= message.get('reset') is True
         self.elevate |= message.get('elevate') is True
         if grip is not None:
             self.grip = grip
+        if keys or drag is not None or self.grip is not None or self.reset or self.elevate:
+            self.joint = None
         self.last_contact = now
         if self.moving():
             self.last_input = self.last_contact
@@ -89,7 +117,8 @@ class Teleop:
         return self.keys | set(self.tap_until)
 
     def moving(self):
-        return bool(self.active_keys() or self.drag is not None or self.reset or self.elevate or self.grip is not None)
+        return bool(self.active_keys() or self.drag is not None or self.reset or self.elevate
+                    or self.grip is not None or self.joint is not None)
 
     async def read(self, target=None, wake=False, *, speed=1800, acc=60, margin=40):
         now = time.monotonic()
@@ -104,7 +133,7 @@ class Teleop:
         if not sample['connected'] and not sample.get('unplugged'):
             raise RuntimeError(f"Hardware fault: {sample.get('error', 'unknown')}")
         if check:
-            self.next_check = now + 0.35
+            self.next_check = now + (0.12 if sample.get('torque_enabled') else 0.35)
         if read_pos:
             self.next_readback = now + 0.12
         if self.connected != sample['connected']:
@@ -126,12 +155,15 @@ class Teleop:
             'tcp': tcp.round(5).tolist(), 'frames': frames.reshape(5, 12).round(7).tolist(),
             'write_ms': self.sample.get('write_ms'), 'voltage': self.sample.get('min_voltage'),
             'torque': self.powered, 'connected': self.connected,
+            'low': self.motion.track_low.tolist(), 'high': self.motion.track_high.tolist(),
+            'can_target': self.can_target(), 'joint': self.joint,
         }), timeout=0.3)
 
     async def tick(self):
         now = time.monotonic()
         if now - self.last_contact > 0.35:
             self.clear_input()
+            self.motion.grip = None
         if self.powered and (now - self.last_contact > 3.0 or now - self.last_input > 300):
             self.stop('teleop_timeout')
         if self.ticket.is_set():
@@ -189,12 +221,24 @@ class Teleop:
             self.motion.grip = self.motion.low[5] + self.grip * (self.motion.high[5] - self.motion.low[5])
             self.grip = None
         ramping = bool(self.motion.path)
-        self.motion.step(self.active_keys(now), self.drag)
+        headroom = (self.sample.get('min_voltage') or 0) >= FAST_VOLTAGE
+        before = self.motion.ticks.copy()
+        fast = not self.connected or (headroom and before[1] >= 1400)
+        self.motion.step(self.active_keys(now), self.drag, self.joint, fast=fast)
+        self.advanced = ramping or (self.motion.ticks != before).any()
+        if self.joint is not None:
+            index, goal = self.joint
+            if self.motion.ticks[index] == goal or self.motion.ticks[index] == before[index]:
+                self.joint = None
         if self.powered:
+            if ramping:
+                speed, acc = (1050, 30) if headroom else (650, 18)
+            else:
+                speed, acc = (3000, 160) if fast else (1800, 60)
             await self.read(
                 self.motion.target,
-                speed=650 if ramping else 1800,
-                acc=18 if ramping else 60,
+                speed=speed,
+                acc=acc,
                 margin=8 if ramping else 40,
             )
         await self.publish(('lifting' if (ramping or self.motion.path) else 'live') if self.powered else 'sim')
@@ -203,6 +247,8 @@ class Teleop:
         deadline = time.monotonic()
         try:
             while not self.socket.closed and not self.ctrl._closing:
+                self.input_event.clear()
+                self.advanced = False
                 try:
                     await self.tick()
                 except MotionCancelled:
@@ -210,7 +256,15 @@ class Teleop:
                         raise
                 period = 1 / (25 if self.connected and not self.powered else HZ)
                 deadline = max(deadline + period, time.monotonic())
-                await asyncio.sleep(deadline - time.monotonic())
+                delay = max(0, deadline - time.monotonic())
+                if self.advanced:
+                    await asyncio.sleep(delay)
+                else:
+                    try:
+                        await asyncio.wait_for(self.input_event.wait(), timeout=delay)
+                        deadline = time.monotonic()
+                    except asyncio.TimeoutError:
+                        pass
         except (ConnectionError, asyncio.TimeoutError):
             self.stop('teleop_connection_lost')
         except Exception as error:
