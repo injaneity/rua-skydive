@@ -223,13 +223,13 @@
   </div>
 
   <div class="top-right">
-    <button id="switchCamBtn" class="icon-btn" title="Reconnect wrist camera">Camera</button>
+    <button id="switchCamBtn" class="icon-btn" title="Switch or reconnect camera">Camera</button>
   </div>
 
   <div class="bottom-ui">
     <div id="subtitles"><span id="subtitleText" aria-live="polite" aria-atomic="true"></span></div>
     <div id="caption" role="status"></div>
-    <div id="notice">Talking saves transcripts and wrist snapshots locally.</div>
+    <div id="notice">Talking saves text and snapshots locally and sends them to OpenAI. Cameras can switch.</div>
     <div class="dock">
       <button id="talkBtn" class="btn btn-talk">Start Talking</button>
       <button id="muteBtn" class="btn btn-ghost hidden">Mute</button>
@@ -246,7 +246,8 @@
     canvas.width = 640;
     canvas.height = 480;
     const context = canvas.getContext('2d');
-    let session = null, wrist = null, captionTimer, subtitleTimer, acting = false, connecting = false;
+    let session = null, activeTrack = null, activeRole = null, availableRoles = [];
+    let switchingCamera = false, captionTimer, subtitleTimer, acting = false, connecting = false;
 
     function subtitle(text, final) {
       if (!text) return;
@@ -280,47 +281,107 @@
       mute.classList.toggle('hidden', !live);
       mute.classList.toggle('muted', !!muted);
       mute.textContent = muted ? 'Unmute' : 'Mute';
-      byId('notice').textContent = live && !muted ? 'Recording transcripts and wrist snapshots locally' : 'Talking saves transcripts and wrist snapshots locally.';
+      byId('notice').textContent = live && !muted ? 'Recording locally · Text and selected camera frames go to OpenAI' : 'Talking saves text and snapshots locally and sends them to OpenAI. Cameras can switch.';
     }
 
     const isWrist = label => /shunccm/i.test(label) || (/1bcf/i.test(label) && /2281/i.test(label));
-    async function connectCamera() {
-      if (camera.disabled || session) return;
+    async function discoverCameras() {
+      let devices = await navigator.mediaDevices.enumerateDevices();
+      if (!devices.some(device => device.kind === 'videoinput' && device.label)) {
+        const permission = await navigator.mediaDevices.getUserMedia({video:true, audio:false});
+        permission.getTracks().forEach(track => track.stop());
+        devices = await navigator.mediaDevices.enumerateDevices();
+      }
+      const videos = devices.filter(device => device.kind === 'videoinput');
+      const wristDev = videos.find(device => /shunccm/i.test(device.label)) || videos.find(device => isWrist(device.label));
+      const laptopDev = videos.find(device => !isWrist(device.label) && /facetime|built-in|macbook/i.test(device.label) && !/desk view/i.test(device.label));
+      availableRoles = [];
+      if (wristDev) availableRoles.push('wrist');
+      if (laptopDev) availableRoles.push('laptop');
+      return {wrist: wristDev, laptop: laptopDev};
+    }
+
+    function sendCameraMeta(active) {
+      if (!active?.id || active.socket?.readyState !== WebSocket.OPEN) return;
+      if (availableRoles.length) active.socket.send('cameras:' + availableRoles.join(','));
+      if (activeRole && activeTrack) active.socket.send(`camera:${activeRole}:${activeTrack.label}`);
+    }
+
+    function startFrameLoop(active) {
+      if (!active?.id) return;
+      active.frameLoop = (active.frameLoop || 0) + 1;
+      const loopId = active.frameLoop;
+      video.requestVideoFrameCallback((time, frame) => snapshot(active, loopId, time, frame));
+    }
+
+    async function connectCamera(preferredRole = null, {fromModel = false} = {}) {
+      if (switchingCamera) return false;
+      switchingCamera = true;
       camera.disabled = true;
+      const previousRole = activeRole;
       try {
-        wrist?.stop();
-        wrist = null;
+        const hadTrack = !!activeTrack;
+        const oldTrack = activeTrack;
+        activeTrack = null;
+        oldTrack?.stop();
         video.srcObject = null;
-        let devices = await navigator.mediaDevices.enumerateDevices();
-        if (!devices.some(device => device.kind === 'videoinput' && device.label)) {
-          const permission = await navigator.mediaDevices.getUserMedia({video:true, audio:false});
-          permission.getTracks().forEach(track => track.stop());
-          devices = await navigator.mediaDevices.enumerateDevices();
+        const map = await discoverCameras();
+        let role = preferredRole;
+        if (role && !map[role]) {
+          if (fromModel) throw new Error(`Camera '${role}' not found`);
+          role = null;
         }
-        const target = devices.find(device => device.kind === 'videoinput' && /shunccm/i.test(device.label)) ||
-          devices.find(device => device.kind === 'videoinput' && isWrist(device.label));
-        if (!target) throw Error();
+        if (!role) role = map.wrist ? 'wrist' : map.laptop ? 'laptop' : null;
+        if (!role || !map[role]) throw new Error('No camera found');
+        if (hadTrack && role === 'wrist') await new Promise(resolve => setTimeout(resolve, 150));
+        const target = map[role];
         const stream = await navigator.mediaDevices.getUserMedia({audio:false, video:{
           deviceId:{exact:target.deviceId}, width:{ideal:640}, height:{ideal:480}, frameRate:{ideal:15, max:15}
         }});
         const [track] = stream.getVideoTracks();
-        if (!isWrist(track.label)) { track.stop(); throw Error(); }
-        wrist = track;
+        if (role === 'wrist' && !isWrist(track.label)) { track.stop(); throw new Error('Wrist camera mismatch'); }
+        activeTrack = track;
+        activeRole = role;
         video.srcObject = stream;
         await video.play();
-        camera.textContent = `SHUNCCM · ${video.videoWidth}×${video.videoHeight}`;
+        const tag = role === 'wrist' ? 'Wrist' : 'Laptop';
+        camera.textContent = `${tag} · ${video.videoWidth}×${video.videoHeight}`;
+        camera.title = availableRoles.length > 1 ? `Switch to ${role === 'wrist' ? 'Laptop' : 'Wrist'} camera` : 'Reconnect camera';
+        if (session?.id && session.socket?.readyState === WebSocket.OPEN) {
+          session.previous = null;
+          session.jpeg = null;
+          session.refresh = true;
+          session.last = 0;
+          sendCameraMeta(session);
+          startFrameLoop(session);
+        }
+        if (fromModel) show(`Switched to ${role} camera`);
         track.onended = track.onmute = () => {
-          if (track !== wrist) return;
+          if (track !== activeTrack || switchingCamera) return;
           if (session) end(session);
+          activeTrack = null;
           camera.textContent = 'Reconnect';
-          show('Wrist camera interrupted. Check USB and reconnect.', true);
+          show(`${tag} camera interrupted. Tap Reconnect.`, true);
         };
-      } catch {
-        wrist?.stop();
-        wrist = null;
+        return true;
+      } catch (err) {
+        if (fromModel && session?.socket?.readyState === WebSocket.OPEN) {
+          session.socket.send(`camera_error:${preferredRole || 'unknown'}:${err?.message || 'Camera switch failed'}`);
+          if (previousRole && previousRole !== preferredRole) {
+            switchingCamera = false;
+            camera.disabled = false;
+            await connectCamera(previousRole, {fromModel: false});
+            return false;
+          }
+        }
+        activeTrack?.stop();
+        activeTrack = null;
+        activeRole = null;
         camera.textContent = 'Reconnect';
-        show('Connect the SHUNCCM wrist camera, then tap Reconnect.', true);
+        show('Connect the wrist or laptop camera, then tap Reconnect.', true);
+        return false;
       } finally {
+        switchingCamera = false;
         camera.disabled = false;
       }
     }
@@ -335,7 +396,7 @@
       }
       while (active.samples.length && socket.bufferedAmount < 6490) socket.send(active.samples.shift().packet);
       if (active.jpeg && !active.samples.length && !socket.bufferedAmount) {
-        if (Date.now() - active.jpeg.time < 145) socket.send(active.jpeg.packet);
+        if (Date.now() - active.jpeg.time < 220) socket.send(active.jpeg.packet);
         active.jpeg = null;
       }
       if (active.samples.length || active.jpeg) active.retry = setTimeout(() => drain(active), 5);
@@ -346,13 +407,13 @@
     thumbnail.height = 24;
     const pixels = thumbnail.getContext('2d', {willReadFrequently:true});
 
-    function snapshot(active, now, metadata) {
-      if (active !== session || !active.id) return;
-      video.requestVideoFrameCallback((time, frame) => snapshot(active, time, frame));
-      if (active.muted || active.encoding) return;
-      if (!wrist || !isWrist(wrist.label) || wrist.muted || wrist.readyState !== 'live' || video.readyState < 2) {
+    function snapshot(active, loopId, now, metadata) {
+      if (active !== session || !active.id || loopId !== active.frameLoop) return;
+      video.requestVideoFrameCallback((time, frame) => snapshot(active, loopId, time, frame));
+      if (active.muted || active.encoding || switchingCamera) return;
+      if (!activeTrack || !activeRole || activeTrack.muted || activeTrack.readyState !== 'live' || video.readyState < 2) {
         end(active);
-        show('Wrist camera lost. Check the arm.');
+        show('Camera lost. Reconnect camera.');
         return;
       }
       if (!active.refresh && now - active.last < 165) return;
@@ -374,7 +435,7 @@
       context.drawImage(video, 0, 0, 640, 480);
       canvas.toBlob(blob => {
         active.encoding = false;
-        if (session !== active || active.muted || !blob || blob.size > 250000) return;
+        if (session !== active || active.muted || switchingCamera || loopId !== active.frameLoop || !blob || blob.size > 250000) return;
         active.jpeg = {time, packet:new Blob([header, blob])};
         drain(active);
       }, 'image/jpeg', .72);
@@ -410,11 +471,11 @@
 
     async function start() {
       if (session) return end(session);
-      if (camera.disabled || !wrist || wrist.muted || wrist.readyState !== 'live') {
-        show('Reconnect the wrist camera before talking.');
+      if (switchingCamera || !activeTrack || activeTrack.muted || activeTrack.readyState !== 'live') {
+        show('Reconnect a camera before talking.');
         return;
       }
-      const active = session = {muted:false, samples:[], refresh:true, last:0};
+      const active = session = {muted:false, samples:[], refresh:true, last:0, frameLoop:0};
       connecting = true;
       update();
       const failure = () => {
@@ -446,14 +507,18 @@
           if (message.type === 'caption') show(message.text);
           if (message.type === 'subtitle') subtitle(message.text, message.final);
           if (message.type === 'refresh') active.refresh = true;
+          if (message.type === 'switch_camera') {
+            connectCamera(message.camera, {fromModel: true});
+            return;
+          }
           statusMessage(message);
           if (message.type !== 'ready' || active.id) return;
           clearTimeout(active.timeout);
           active.id = message.session_id;
           connecting = false;
           update();
-          socket.send('camera:' + wrist.label);
-          video.requestVideoFrameCallback((time, frame) => snapshot(active, time, frame));
+          sendCameraMeta(active);
+          startFrameLoop(active);
           active.sync = setInterval(() => {
             if (active.muted && socket.readyState === WebSocket.OPEN) socket.send('idle');
           }, 400);
@@ -485,7 +550,13 @@
     }
 
     talk.onclick = start;
-    camera.onclick = connectCamera;
+    camera.onclick = () => {
+      if (availableRoles.length > 1 && activeRole) {
+        connectCamera(activeRole === 'wrist' ? 'laptop' : 'wrist');
+      } else {
+        connectCamera();
+      }
+    };
     mute.onclick = () => {
       if (!session?.id || session.socket.readyState !== WebSocket.OPEN) return;
       session.muted = !session.muted;

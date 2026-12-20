@@ -39,48 +39,66 @@ class CohereNanoSG:
         Model.post_load_hook(self.model, CACHE)
         self.model.eval()
         self.model._frontend.config.dither = 0
-        self.reset()
         warm = np.random.default_rng(0).integers(-600, 600, 32000, dtype='<i2')
         for length in (8000, 13760, 17600, 32000):
             self.decode(warm[:length].tobytes())
+
+    def decode(self, pcm):
+        samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768
+        return self.model.generate(samples, language='auto', transcript_mode='verbatim', max_tokens=48).text.strip()
+
+    def push(self, snapshot):
+        pcm, final = snapshot
+        text = self.decode(pcm) if pcm else ''
+        return [text] if text else [], text if final else None
+
+    def close(self):
+        self.model = None
+        mx.clear_cache()
+
+
+class SpeechWindow:
+    def __init__(self, owner):
+        self.owner = owner
+        self.turn = self.discard = 0
+        self.reset()
 
     def reset(self):
         self.lead = deque([bytes(640)] * 5, maxlen=5)
         self.frames = []
         self.voiced = self.silent = self.next_partial = 0
 
-    def decode(self, pcm):
-        samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768
-        return self.model.generate(samples, language='auto', transcript_mode='verbatim', max_tokens=48).text.strip()
-
-    def push(self, frame):
+    def feed(self, frame, owner):
+        if self.owner != owner:
+            self.owner = owner
+            self.reset()
+            self.discard = 11
         samples = np.frombuffer(frame, dtype='<i2').astype(np.float32) / 32768
         speech = np.mean(samples**2) >= .003**2
+        if self.discard:
+            self.discard = 11 if speech else self.discard - 1
+            return None
         if not self.frames:
             if not speech:
                 self.lead.append(frame)
-                return [], None
+                return None
             self.frames.extend(self.lead)
             self.next_partial = len(self.frames) + 20
         self.frames.append(frame)
         self.voiced += int(speech)
+        if speech and self.voiced == 6:
+            self.turn += 1
         self.silent = 0 if speech else self.silent + 1
         if len(self.frames) >= 305:
             raise RuntimeError('Voice turn too long or microphone too noisy')
         if self.silent >= 11:
-            text = self.decode(b''.join(self.frames[:-7])) if self.voiced >= 6 else ''
+            pcm = b''.join(self.frames[:-7]) if self.voiced >= 6 else b''
             self.reset()
-            return [text] if text else [], text
+            return (pcm, True) if pcm else None
         if len(self.frames) >= self.next_partial and speech and self.voiced >= 8:
             self.next_partial = len(self.frames) + 18
-            text = self.decode(b''.join(self.frames))
-            return [text] if text else [], None
-        return [], None
-
-    def close(self):
-        self.reset()
-        self.model = None
-        mx.clear_cache()
+            return b''.join(self.frames), False
+        return None
 
 
 if __name__ == '__main__':

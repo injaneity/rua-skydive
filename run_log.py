@@ -89,35 +89,41 @@ class RunLog:
                 line = json.dumps(record, separators=(',', ':'), ensure_ascii=True)
                 stream.write(re.sub(r'\bsk-[a-zA-Z0-9_-]{16,}', '[redacted]', line) + '\n')
 
-    def receive(self, data_url, camera, captured_ms, positions=None):
+    def receive(self, data_url, camera, captured_ms, positions=None, role=None):
         if not self.session_id or self.closed:
             raise ValueError('No active run')
-        if not isinstance(camera, str) or not re.search(r'shunccm|1bcf.*2281', camera, re.I):
-            raise ValueError('Expected SHUNCCM wrist camera')
-        if not isinstance(captured_ms, int) or not 0 <= int(time.time() * 1000) - captured_ms <= FRESH_MS:
+        if not isinstance(camera, str) or not camera.strip():
+            raise ValueError('Expected camera label')
+        role = role or ('wrist' if re.search(r'shunccm|1bcf.*2281', camera, re.I) else 'laptop')
+        if role not in ('wrist', 'laptop'):
+            raise ValueError('Invalid camera role')
+        if not isinstance(captured_ms, int) or not -20 <= int(time.time() * 1000) - captured_ms <= FRESH_MS:
             raise ValueError('Stale camera timestamp')
-        if self.latest and captured_ms <= self.latest['captured_ms']:
+        switched = bool(self.latest and self.latest.get('role') != role)
+        if self.latest and not switched and captured_ms <= self.latest['captured_ms']:
             raise ValueError('Out-of-order camera frame')
         if not isinstance(data_url, str) or not data_url.startswith(JPEG) or len(data_url) > 512_000:
             raise ValueError('Expected a small JPEG')
         jpeg = base64.b64decode(data_url[len(JPEG):], validate=True)
         if not jpeg.startswith(b'\xff\xd8\xff') or not jpeg.endswith(b'\xff\xd9'):
             raise ValueError('Invalid JPEG')
-        self.latest = dict(captured_ms=captured_ms, camera=camera[:128], data_url=data_url,
+        if switched:
+            self.frames.clear()
+        self.latest = dict(captured_ms=captured_ms, camera=camera.strip()[:128], role=role, data_url=data_url,
                            jpeg=jpeg, positions=positions)
         for prior in self.frames:
             if prior['jpeg'] == jpeg:
                 self.frames.remove(prior)
                 break
         self.frames.append(self.latest)
-        if captured_ms - self.keyframe_ms >= 2000:
+        if captured_ms - self.keyframe_ms >= 2000 or switched:
             self.keyframe_ms = captured_ms
-            self.event('frame.keyframe', frame=self.frame())
+            self.event('frame.keyframe', frame=self.frame(), role=role)
         for seq, (after_ms, timer) in list(self.pending.items()):
             if captured_ms > after_ms:
                 timer.cancel()
                 del self.pending[seq]
-                self.event('frame.after', for_seq=seq, frame=self.frame())
+                self.event('frame.after', for_seq=seq, frame=self.frame(), role=role)
         self.updated.set()
         self.updated = asyncio.Event()
 
@@ -126,9 +132,10 @@ class RunLog:
         if not current or time.time() * 1000 - current['captured_ms'] > FRESH_MS:
             return None
         if 'frame' not in current:
-            name = f"frames/{current['captured_ms']}.jpg"
+            name = f"frames/{current['captured_ms']}_{current.get('role', 'cam')}.jpg"
             if not self.event('frame.saved', frame=name, jpeg=current['jpeg'], camera=current['camera'],
-                              captured_ms=current['captured_ms'], positions=current['positions']):
+                              role=current.get('role', 'wrist'), captured_ms=current['captured_ms'],
+                              positions=current['positions']):
                 return None
             current['frame'] = name
         return current['frame']
@@ -138,13 +145,14 @@ class RunLog:
         if not self.latest or now - self.latest['captured_ms'] >= 150:
             return []
         content = []
+        role = self.latest.get('role', 'wrist')
         prior = next((item for item in self.frames if item is not self.latest and
-                      now - item['captured_ms'] < FRESH_MS), None)
+                      item.get('role') == role and now - item['captured_ms'] < FRESH_MS), None)
         for item in (prior, self.latest):
             if not item:
                 continue
             refs[item['data_url']] = self.frame(item)
-            label = {'wrist': 'current' if item is self.latest else 'earlier',
+            label = {'camera': item.get('role', 'wrist'), 'frame': 'current' if item is self.latest else 'earlier',
                      'captured_ms': item['captured_ms'], 'last_known_positions': item['positions']}
             content.extend([{'type': 'input_text', 'text': json.dumps(label, separators=(',', ':'))},
                             {'type': 'input_image', 'image_url': item['data_url'], 'detail': 'low'}])
@@ -170,19 +178,22 @@ class RunLog:
         self.pending.pop(seq)[1].cancel()
         self.event('frame.unavailable', for_seq=seq, reason=reason)
 
-    async def next_image(self):
+    async def next_image(self, expected_role=None):
         after_ms = time.time() * 1000
         if not self.latest:
-            raise ValueError('No wrist camera for requested observation')
+            raise ValueError('No camera for requested observation')
         try:
             async with asyncio.timeout(FRESH_MS / 1000):
-                while not self.closed and (self.latest['captured_ms'] <= after_ms or
-                                           time.time() * 1000 - self.latest['captured_ms'] >= 150):
+                while not self.closed and (
+                    self.latest['captured_ms'] <= after_ms
+                    or time.time() * 1000 - self.latest['captured_ms'] >= 150
+                    or (expected_role and self.latest.get('role') != expected_role)
+                ):
                     await self.updated.wait()
         except TimeoutError as exc:
-            raise ValueError('Timed out waiting for a fresh post-move wrist frame') from exc
+            raise ValueError('Timed out waiting for a fresh post-action camera frame') from exc
         if self.closed:
-            raise ValueError('Wrist camera closed')
+            raise ValueError('Camera closed')
 
     def close(self, reason):
         self.latest = None

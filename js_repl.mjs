@@ -39,6 +39,7 @@ async function evaluate({ id, code, timeoutMs }) {
     park: () => call("park"),
     sleep: (seconds) => call("sleep", { seconds }),
     say: (text) => call("say", { text }),
+    useCamera: (source) => call("useCamera", { source }),
   });
   try {
     const context = { robot, sleep: robot.sleep,

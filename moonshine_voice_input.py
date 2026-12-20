@@ -20,9 +20,21 @@ FILES = ('adapter.ort', 'cross_kv.ort', 'decoder_kv.ort', 'encoder.ort', 'fronte
          'frontend.weights.ort', 'streaming_config.json', 'tokenizer.bin')
 DIGEST = 'ce857918b584c75d4a0fce335dfb1e1587d51cb2fa2ff2b5583ff6ef279a936e'
 STOP = re.compile(r"\b(?:stop(?:ped)?|cancel(?:led|ed)?|freeze|park(?:ed)?|halt|abort|emergency|do not|don't|dont|never|wait)\b", re.I)
-QUERY = re.compile(r'\b(?:state|status|telemetry|voltage|temperature|positions?|battery|what do you see|describe)\b', re.I)
-ACTION = re.compile(r'\b(?:wave|lift|lower|raise|look|turn|rotate|tilt|pan|reach|grab|grasp|point|pick up|put down|drop|release|hold|push|pull|tap|touch|dance|nod|shake|draw|write|code|open|close|move|go)\b', re.I)
+QUERY = re.compile(r'\b(?:state|status|telemetry|voltage|temperature|positions?|battery|what do you see|describe|camera|see|find|locate|check)\b', re.I)
+ACTION = re.compile(r'\b(?:wave|lift|lower|raise|look|turn|rotate|tilt|pan|reach|grab|grasp|point|pick up|put down|drop|release|hold|push|pull|tap|touch|dance|nod|shake|draw|write|code|open|close|move|go|follow|replicate|copy|mimic|mirror|imitate|watch|track|find|search|scan|switch|use|camera|laptop|wrist|webcam|center|reset|home|level|show|face)\b', re.I)
 DIRECTION = re.compile(r'\b(?:left|right|up|down|forward|backwards?|back|closer|away|higher|lower)\b', re.I)
+
+CAMERA_ALIASES = {
+    'wrist': 'wrist', 'arm': 'wrist', 'robot': 'wrist', 'gripper': 'wrist', 'shunccm': 'wrist', 'own': 'wrist', 'self': 'wrist',
+    'laptop': 'laptop', 'macbook': 'laptop', 'webcam': 'laptop', 'localhost': 'laptop', 'user': 'laptop', 'front': 'laptop', 'built-in': 'laptop', 'facetime': 'laptop',
+}
+
+
+def normalize_camera_role(source):
+    key = str(source or '').strip().lower()
+    if key in CAMERA_ALIASES:
+        return CAMERA_ALIASES[key]
+    raise ValueError("Camera source must be 'wrist' or 'laptop'")
 
 
 def speech_frame(samples):
@@ -125,42 +137,104 @@ class VoiceInput:
         self.ctrl = controller
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='asr')
         self.engine = None
+        self.window_type = None
         self.socket = None
         self.generation = 0
         self.capture = 0
         self.muted = False
+        self.camera_role = None
+        self.camera_label = ''
+        self.available_cameras = []
+        self._switch_error = None
+        self._switching_until = 0.0
+        self._switch_event = asyncio.Event()
         self.drained = asyncio.Event()
         self.drained.set()
 
-    async def fresh_frame(self):
+    async def request_refresh(self):
+        socket = self.socket
+        if socket is not None and not self.muted and not socket.closed:
+            await socket.send_json({'type': 'refresh'})
+
+    async def fresh_frame(self, force=False, expected_role=None):
         socket = self.socket
         if socket is None or self.muted or socket.closed:
-            raise RuntimeError('Wrist stream is not active')
-        if not 0 <= time.time()*1000 - self.capture < 145:
+            raise RuntimeError('Camera stream is not active')
+        latest = self.ctrl.run.latest
+        role_ok = not expected_role or (latest and latest.get('role') == expected_role)
+        fresh = bool(latest) and 0 <= time.time() * 1000 - self.capture < 150 and role_ok
+        if force or not fresh:
             changed = self.ctrl.run.updated
             try:
-                async with asyncio.timeout(.35):
+                async with asyncio.timeout(.65):
                     await socket.send_json({'type': 'refresh'})
-                    await changed.wait()
+                    while True:
+                        await changed.wait()
+                        changed = self.ctrl.run.updated
+                        latest = self.ctrl.run.latest
+                        if latest and (not expected_role or latest.get('role') == expected_role) and time.time() * 1000 - latest['captured_ms'] < 150:
+                            break
             except TimeoutError:
-                raise RuntimeError('No fresh wrist frame. Repeat your request.') from None
-        if self.socket is not socket or self.muted or not 0 <= time.time()*1000 - self.capture < 150:
-            raise RuntimeError('No fresh wrist frame. Repeat your request.')
+                raise RuntimeError('No fresh camera frame. Repeat your request.') from None
+        latest = self.ctrl.run.latest
+        if (self.socket is not socket or self.muted or not latest
+                or (expected_role and latest.get('role') != expected_role)
+                or time.time() * 1000 - latest['captured_ms'] >= 150):
+            raise RuntimeError('No fresh camera frame. Repeat your request.')
+
+    async def switch_camera(self, source):
+        role = normalize_camera_role(source)
+        socket = self.socket
+        if socket is None or self.muted or socket.closed:
+            raise RuntimeError('Camera stream is not active')
+        if self.available_cameras and role not in self.available_cameras:
+            raise RuntimeError(f"Camera '{role}' is unavailable (available: {', '.join(self.available_cameras)})")
+        if self.camera_role == role and self.ctrl.run.latest and self.ctrl.run.latest.get('role') == role:
+            await self.fresh_frame(expected_role=role)
+            return {'camera': role, 'device': self.camera_label, 'switched': False,
+                    'available_cameras': list(self.available_cameras)}
+        self._switch_error = None
+        self._switching_until = time.monotonic() + 4.5
+        self._switch_event.clear()
+        self.capture = 0
+        await socket.send_json({'type': 'switch_camera', 'camera': role})
+        try:
+            async with asyncio.timeout(4.0):
+                while True:
+                    if self._switch_error:
+                        raise RuntimeError(self._switch_error)
+                    if self.socket is not socket or self.muted or socket.closed:
+                        raise RuntimeError('Camera stream closed during switch')
+                    latest = self.ctrl.run.latest
+                    if self.camera_role == role and latest and latest.get('role') == role and time.time() * 1000 - latest['captured_ms'] < 150:
+                        break
+                    self._switch_event.clear()
+                    await self._switch_event.wait()
+        except TimeoutError:
+            raise RuntimeError(f"Timed out switching to '{role}' camera") from None
+        finally:
+            self._switching_until = 0.0
+        self.ctrl.run.event('camera.switched', role=role, device=self.camera_label)
+        return {'camera': role, 'device': self.camera_label, 'switched': True,
+                'available_cameras': list(self.available_cameras)}
 
     async def video(self, frames, session):
         while True:
-            generation, camera, packet = await frames.get()
-            if self.muted or generation != self.generation or session != self.ctrl.active_session_id:
+            generation, role, camera, packet = await frames.get()
+            if self.muted or generation != self.generation or session != self.ctrl.active_session_id or role != self.camera_role:
                 continue
             captured = struct.unpack_from('>Q', packet, 1)[0]
-            if captured <= self.capture or not 0 <= time.time()*1000 - captured < 150:
+            if (self.ctrl.run.latest and self.ctrl.run.latest.get('role') == role and captured <= self.capture):
+                continue
+            if not -20 <= time.time() * 1000 - captured < 150:
                 continue
             data = 'data:image/jpeg;base64,' + base64.b64encode(memoryview(packet)[9:]).decode('ascii')
             try:
-                self.ctrl.ingest_frame(session, camera, captured, data)
+                self.ctrl.ingest_frame(session, camera, captured, data, role=role)
             except ValueError:
                 continue
             self.capture = captured
+            self._switch_event.set()
 
     async def work(self, function, *args):
         return await asyncio.get_running_loop().run_in_executor(self.executor, function, *args)
@@ -168,8 +242,9 @@ class VoiceInput:
     async def start(self):
         backend = os.environ.get('ASR_BACKEND', 'cohere')
         if backend == 'cohere':
-            from cohere_nano_sg import CohereNanoSG
+            from cohere_nano_sg import CohereNanoSG, SpeechWindow
             self.engine = await self.work(CohereNanoSG)
+            self.window_type = SpeechWindow
         elif backend == 'moonshine':
             self.engine = await self.work(Recognizer)
         else:
@@ -194,23 +269,31 @@ class VoiceInput:
         socket = self.socket = web.WebSocketResponse(max_msg_size=256*1024, heartbeat=8, compress=False)
         self.drained.clear()
         session = 'voice-' + secrets.token_hex(12)
-        queue = asyncio.Queue(maxsize=10)
+        window = self.window_type((self.generation, ctrl.epoch)) if self.window_type else None
+        queue = asyncio.Queue(maxsize=1 if window else 10)
         frames = asyncio.Queue(maxsize=1)
         tasks = []
         self.capture = 0
         self.muted = False
+        self.camera_role = None
+        self.camera_label = ''
+        self.available_cameras = []
+        self._switch_error = None
+        self._switching_until = 0.0
         camera = ''
+        camera_role = ''
         reason = 'voice_disconnect'
         try:
             await socket.prepare(request)
-            await self.work(self.engine.reset)
+            if not window:
+                await self.work(self.engine.reset)
             if ctrl._closing or ctrl._blocked() or ctrl._busy():
                 return socket
             ctrl.active_session_id = session
             ctrl.start_run(session, voice_model=self.engine.name)
             ctrl.ui_clients.add(socket)
             await socket.send_json({'type': 'ready', 'session_id': session, 'voice_model': self.engine.label})
-            tasks = [asyncio.create_task(self.consume(socket, queue, session)),
+            tasks = [asyncio.create_task(self.consume(socket, queue, session, window)),
                      asyncio.create_task(self.video(frames, session))]
             def failed(task):
                 if not task.cancelled() and task.exception() and ctrl.active_session_id == session:
@@ -224,7 +307,7 @@ class VoiceInput:
                 if not self.muted and time.monotonic() - last_audio > 1:
                     reason = 'audio_timeout'
                     break
-                if not self.muted and time.time() * 1000 - (self.capture or camera_start) > 2300:
+                if not self.muted and time.monotonic() >= self._switching_until and time.time() * 1000 - (self.capture or camera_start) > 2800:
                     reason = 'camera_timeout'
                     break
                 if message.type == WSMsgType.BINARY and message.data[:1] == b'A' and len(message.data) == 649 and not self.muted:
@@ -233,22 +316,64 @@ class VoiceInput:
                     if not -2 <= time.time() * 1000 - captured <= 200:
                         reason = 'delayed_audio'
                         break
-                    if queue.full():
+                    owner = (self.generation, ctrl.epoch)
+                    frame = message.data[9:]
+                    if window:
+                        if ctrl._blocked():
+                            continue
+                        try:
+                            frame = window.feed(frame, owner)
+                        except RuntimeError:
+                            reason = 'voice_turn_too_long'
+                            break
+                        if frame is None:
+                            continue
+                        if queue.full():
+                            pending_owner, _, _, pending = queue.get_nowait()
+                            if pending_owner == owner and pending[1]:
+                                self.generation += 1
+                                ctrl._request_park('voice_backlog')
+                                continue
+                            ctrl.run.event('voice.skip', reason='superseded_partial')
+                    elif queue.full():
                         while not queue.empty():
                             queue.get_nowait()
                         self.generation += 1
                         ctrl._request_park('audio_discontinuity')
-                    queue.put_nowait((self.generation, ctrl.epoch, captured, message.data[9:]))
-                elif message.type == WSMsgType.BINARY and not self.muted and camera and message.data[:1] == b'J' and len(message.data) > 10:
+                        continue
+                    queue.put_nowait((owner, captured, window.turn if window else None, frame))
+                elif message.type == WSMsgType.BINARY and not self.muted and camera and camera_role and message.data[:1] == b'J' and len(message.data) > 10:
                     if frames.full():
                         frames.get_nowait()
-                    frames.put_nowait((self.generation, camera, message.data))
-                elif message.type == WSMsgType.TEXT and message.data.startswith('camera:') and not camera:
-                    label = message.data[7:200].strip()
-                    if not ('shunccm' in label.lower() or ('1bcf' in label.lower() and '2281' in label)):
+                    frames.put_nowait((self.generation, camera_role, camera, message.data))
+                elif message.type == WSMsgType.TEXT and message.data.startswith('camera:'):
+                    raw = message.data[7:240].strip()
+                    if raw.startswith(('wrist:', 'laptop:')):
+                        role, label = raw.split(':', 1)
+                        label = label.strip()
+                    else:
+                        label = raw
+                        role = 'wrist' if ('shunccm' in label.lower() or ('1bcf' in label.lower() and '2281' in label)) else 'laptop'
+                    wrist = 'shunccm' in label.lower() or ('1bcf' in label.lower() and '2281' in label)
+                    if not label or (role == 'wrist') != wrist or (self.available_cameras and role not in self.available_cameras):
                         reason = 'wrong_camera'
                         break
-                    camera = label
+                    camera_role, camera = role, label
+                    self.camera_role, self.camera_label = role, label
+                    if role not in self.available_cameras:
+                        self.available_cameras.append(role)
+                    camera_start = time.time() * 1000
+                    self.capture = 0
+                    ctrl.run.event('camera.active', role=role, device=label)
+                elif message.type == WSMsgType.TEXT and message.data.startswith('cameras:'):
+                    roles = [role.strip() for role in message.data[8:120].split(',') if role.strip() in ('wrist', 'laptop')]
+                    self.available_cameras = list(dict.fromkeys(roles))
+                    ctrl.run.event('camera.available', cameras=self.available_cameras)
+                elif message.type == WSMsgType.TEXT and message.data.startswith('camera_error:'):
+                    self._switch_error = message.data[13:240].strip() or 'Camera switch failed'
+                    self._switching_until = 0.0
+                    self._switch_event.set()
+                    ctrl.run.event('camera.error', error=self._switch_error)
                 elif message.type == WSMsgType.TEXT and message.data in ('mute', 'resume', 'end', 'park', 'gap'):
                     if message.data == 'end':
                         reason = 'voice_end'
@@ -272,6 +397,12 @@ class VoiceInput:
             reason = 'audio_timeout'
         finally:
             self.generation += 1
+            self.camera_role = None
+            self.camera_label = ''
+            self.available_cameras = []
+            self._switching_until = 0.0
+            self._switch_error = 'Camera session ended'
+            self._switch_event.set()
             ctrl.ui_clients.discard(socket)
             try:
                 if ctrl.active_session_id == session:
@@ -296,32 +427,42 @@ class VoiceInput:
                 break
             yield message
 
-    async def consume(self, socket, queue, session):
+    async def consume(self, socket, queue, session, window):
         ctrl = self.ctrl
         previous = ''
         stopped = False
         discard = 0
         current = (self.generation, ctrl.epoch)
         while True:
-            generation, epoch, captured, frame = await queue.get()
+            owner, captured, turn, frame = await queue.get()
+            generation, epoch = owner
             if generation != self.generation or epoch != ctrl.epoch or ctrl._blocked():
                 continue
-            if time.time() * 1000 - captured > 200:
+            if time.time() * 1000 - captured > (900 if window else 200):
                 raise RuntimeError('Delayed audio')
             if (generation, epoch) != current:
-                await self.work(self.engine.reset)
                 previous, stopped = '', False
-                discard = 11
+                if not window:
+                    await self.work(self.engine.reset)
+                    discard = 11
                 current = (generation, epoch)
             if discard:
                 samples = np.frombuffer(frame, dtype='<i2').astype(np.float32) / 32768
                 discard = 11 if speech_frame(samples) else discard - 1
                 continue
-            partials, final = await self.work(self.engine.push, frame)
+            started = time.perf_counter()
+            partials, final = await asyncio.wait_for(self.work(self.engine.push, frame), timeout=1.2)
             if socket.closed or ctrl.active_session_id != session or ctrl._closing:
                 return
             if generation != self.generation or epoch != ctrl.epoch or ctrl._blocked():
                 continue
+            if window:
+                ctrl.run.event('voice.decode', turn=turn, final=final is not None,
+                               elapsed_ms=round((time.perf_counter()-started)*1000, 1))
+                if window.turn != turn and not any(STOP.search(text) for text in partials):
+                    ctrl.run.event('voice.skip', reason='newer_speech')
+                    previous = ''
+                    continue
             for text in partials:
                 if text == previous or stopped:
                     continue
@@ -338,6 +479,11 @@ class VoiceInput:
                     ctrl._preempt('new_instruction', text)
                     epoch = ctrl.epoch
                     current = (generation, epoch)
+                    if window:
+                        window.owner = current
+                        if not queue.empty():
+                            _, timestamp, queued_turn, snapshot = queue.get_nowait()
+                            queue.put_nowait((current, timestamp, queued_turn, snapshot))
                 else:
                     ctrl.run.event('voice.partial', text=text, reason='pending_final' if command(text) else 'unclear')
                 previous = text
@@ -348,7 +494,9 @@ class VoiceInput:
                     await asyncio.wait([ctrl.active_cook_task], timeout=.1)
                     if socket.closed or generation != self.generation or epoch != ctrl.epoch or ctrl.active_session_id != session:
                         continue
-                if final and command(final) and not ctrl._busy() and not ctrl._blocked() and epoch == ctrl.epoch:
+                if window and (window.turn != turn or time.time()*1000 - captured > 1200):
+                    ctrl.run.event('voice.skip', reason='stale_final')
+                elif final and command(final) and not ctrl._busy() and not ctrl._blocked() and epoch == ctrl.epoch:
                     delegation = secrets.token_hex(12)
                     ctrl._record_transcript('user', final)
                     ctrl.run.event('session.delegation.created', id=delegation, reason='local_final', transcript=final)
