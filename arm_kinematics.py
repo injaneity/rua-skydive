@@ -6,13 +6,15 @@ from robot_controller import LEVEL_ROLL, SERVO_IDS
 
 
 HZ = 60
-FLOOR = 20.0
+FLOOR = 65.0
 RAD_PER_TICK = math.tau / 4096
-READY = (2047, 1860, 2120, 2047, LEVEL_ROLL, 1850)
-LIFT = (2047, 1450, 2700, 2450, LEVEL_ROLL, 1850)
+READY = (2047, 1820, 2060, 2000, LEVEL_ROLL, 1850)
+ELEVATED = (2047, 1780, 1940, 1920, LEVEL_ROLL, 1850)
+LIFT = (2047, 1360, 2700, 2200, LEVEL_ROLL, 1850)
 REST = (2038, 1011, 3103, 2793, 2140, 1856)
 LIMITS = ((788, 3306), (866, 3228), (952, 3143), (882, 3213), (133, 3962), (1361, 2734))
 SLEW = np.array([10, 9, 10, 12, 16, 22])
+LIFT_SLEW = np.array([10, 8, 10, 10, 14, 18])
 
 
 def _rpy(roll, pitch, yaw):
@@ -59,12 +61,14 @@ def inverse_step(ticks, displacement, low, high):
 
 class Motion:
     def __init__(self, ticks=READY, limits=LIMITS):
-        self.low, self.high = np.array(limits, dtype=int).T
-        self.low += 40
-        self.high -= 40
-        if np.any(self.low > READY) or np.any(self.high < READY) or np.any(self.low > LIFT) or np.any(self.high < LIFT):
+        raw_low, raw_high = np.array(limits, dtype=int).T
+        self.low = raw_low + 40
+        self.high = raw_high - 40
+        if (np.any(self.low > READY) or np.any(self.high < READY)
+                or np.any(self.low > ELEVATED) or np.any(self.high < ELEVATED)
+                or np.any(self.low > LIFT) or np.any(self.high < LIFT)):
             raise ValueError('Arm calibration does not support the safe lift')
-        self.ticks = np.clip(np.array(ticks, dtype=float), self.low, self.high)
+        self.ticks = np.clip(np.array(ticks, dtype=float), raw_low + 2, raw_high - 2)
         self.path = []
         self.grip = None
 
@@ -72,22 +76,29 @@ class Motion:
     def target(self):
         return dict(zip(SERVO_IDS, np.rint(self.ticks).astype(int).tolist()))
 
-    def reset(self, lift=False):
+    def _plan(self, waypoints, *, lift=False):
         self.grip = None
         self.path.clear()
-        start = self.ticks
-        for end in ([LIFT, READY] if lift else [READY]):
-            distance = np.array(end) - start
-            count = max(24, math.ceil(1.6 * np.max(np.abs(distance) / SLEW)))
+        start = self.ticks.copy()
+        slew = LIFT_SLEW if lift else SLEW
+        for end in waypoints:
+            distance = np.array(end, dtype=float) - start
+            count = max(30 if lift else 24, math.ceil((1.25 if lift else 1.6) * np.max(np.abs(distance) / slew)))
             for step in range(1, count + 1):
                 sample = start + distance * (0.5 - 0.5 * math.cos(math.pi * step / count))
                 if not lift and chain(np.rint(sample))[0][2] < FLOOR:
                     self.path.clear()
                     return False
                 self.path.append(sample)
-            start = np.array(end)
+            start = np.array(end, dtype=float)
         self.path.reverse()
         return True
+
+    def reset(self, lift=False):
+        return self._plan([LIFT, READY] if lift else [READY], lift=lift)
+
+    def elevate(self, lift=False):
+        return self._plan([LIFT, ELEVATED] if lift else [ELEVATED], lift=lift)
 
     def step(self, keys, drag=None):
         if self.path:
@@ -107,10 +118,13 @@ class Motion:
             change[5] = 20 * (('KeyX' in keys) - ('KeyZ' in keys))
         elif self.grip is not None:
             change[5] = np.clip(self.grip - self.ticks[5], -SLEW[5], SLEW[5])
+        current_tcp, _ = chain(np.rint(self.ticks))
         for _ in range(6):
             candidate = np.clip(self.ticks + change, self.low, self.high)
             tcp, frames = chain(np.rint(candidate))
-            if tcp[2] >= FLOOR and frames[2:, 2, 3].min() >= FLOOR:
+            above = tcp[2] >= FLOOR and frames[2:, 2, 3].min() >= FLOOR
+            escaping = current_tcp[2] < FLOOR and tcp[2] > current_tcp[2] + 0.5
+            if above or escaping:
                 self.ticks = candidate
                 return
             change[:5] *= 0.5

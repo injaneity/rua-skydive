@@ -86,7 +86,7 @@ def goal_bytes(position, speed, acc):
     return bytes([acc]) + pack_u16(position) + b'\0\0' + pack_u16(speed)
 
 
-def sync_packet(positions, speed=2800, acc=150):
+def sync_packet(positions, speed=1800, acc=60):
     data = b''.join(bytes([sid]) + goal_bytes(positions[sid], speed, acc) for sid in SERVO_IDS)
     return build_packet(BROADCAST, INST_SYNC_WRITE, bytes([ACCEL, 7]) + data)
 
@@ -124,6 +124,9 @@ class SO101Controller:
                     raise OSError("Short serial write")
             reply = read_response(self._ser)
             if reply and reply[2] == sid and len(reply) == length + 6:
+                if reply[4] == 1:
+                    time.sleep(0.015)
+                    continue
                 if reply[4]:
                     raise OSError(f"Servo {sid} error {reply[4]} at register {addr}")
                 return reply[5:-1]
@@ -147,6 +150,7 @@ class SO101Controller:
     def _check_voltage(self):
         minimum = min(self._read(sid, VOLTAGE) for sid in SERVO_IDS) / 10
         if minimum < MIN_VOLTAGE:
+            time.sleep(0.02)
             minimum = min(self._read(sid, VOLTAGE) for sid in SERVO_IDS) / 10
         if minimum < MIN_VOLTAGE:
             raise OSError(f"Low voltage: {minimum:.1f} V")
@@ -242,10 +246,10 @@ class SO101Controller:
             except (OSError, RuntimeError, TerminalError) as exc:
                 return self._bus_error(exc)
 
-    def _sync_write(self, target):
+    def _sync_write(self, target, speed=1800, acc=60, margin=40):
         if not self.torque_enabled or self.fault:
             raise RuntimeError('Stream inhibited')
-        packet = sync_packet(self._resolve_pose(target))
+        packet = sync_packet(self._resolve_pose(target, margin), speed=speed, acc=acc)
         with self._tx:
             self._check_cancel()
             start = time.perf_counter_ns()
@@ -253,7 +257,7 @@ class SO101Controller:
                 raise OSError('Short sync write')
             return round((time.perf_counter_ns() - start) / 1e6, 3)
 
-    def teleop_sample(self, ticket, target=None, *, wake=False, check=False):
+    def teleop_sample(self, ticket, target=None, *, wake=False, check=False, speed=1800, acc=60, margin=40):
         with self._lock:
             self._ticket = ticket
             self._check_cancel()
@@ -269,7 +273,7 @@ class SO101Controller:
                     if self._read(2, POSITION, 2) >= 1400:
                         raise ValueError('Support arm at rest before lifting')
                     self._enable()
-                elapsed = self._sync_write(target) if target is not None else None
+                elapsed = self._sync_write(target, speed=speed, acc=acc, margin=margin) if target is not None else None
                 positions = self._positions()
                 return {'connected': True, 'torque_enabled': self.torque_enabled, 'min_voltage': self._voltage,
                         'ticks': list(positions.values()), 'limits': list(self.limits.values()), 'write_ms': elapsed}
@@ -307,8 +311,8 @@ class SO101Controller:
         self.start_pos = self._positions()
         if self.start_pos[2] >= 1400:
             raise ValueError("Start with the arm supported in its resting pose")
-        for sid, position in self._resolve_pose(self.start_pos).items():
-            self._goal(sid, position, 450, 20)
+        for sid, position in self._resolve_pose(self.start_pos, margin=0).items():
+            self._goal(sid, position, 450, 18)
         time.sleep(0.03)
         try:
             for sid in SERVO_IDS:
@@ -347,8 +351,13 @@ class SO101Controller:
 
     def _lift(self):
         if self._read(2, POSITION, 2) < 1400:
-            self._move({1: 2047, 2: 1450, 3: 2700, 4: 2450, 5: 2047}, 1.2)
-        self._move({1: 2047, 2: 1860, 3: 2120, 4: 2047, 5: LEVEL_ROLL, 6: 1850}, 1.1)
+            self._move({1: 2047, 2: 1360, 3: 2700, 4: 2200, 5: LEVEL_ROLL}, 1.3, speed=750)
+        self._move({1: 2047, 2: 1820, 3: 2060, 4: 2000, 5: LEVEL_ROLL, 6: 1850}, 1.2, speed=750)
+
+    def _elevate(self):
+        if self._read(2, POSITION, 2) < 1400:
+            self._move({1: 2047, 2: 1360, 3: 2700, 4: 2200, 5: LEVEL_ROLL}, 1.3, speed=750)
+        self._move({1: 2047, 2: 1780, 3: 1940, 4: 1920, 5: LEVEL_ROLL, 6: 1850}, 1.2, speed=750)
 
     def _wave(self, cycles=2):
         cycles = max(1, min(6, int(cycles)))
@@ -420,7 +429,7 @@ class SO101Controller:
             self._check_cancel()
             if self.fault:
                 raise RuntimeError(self.fault)
-            actions = {"enable": self._enable, "lift": self._lift, "wave": self._wave, "snap": self._snap, "look": self._look,
+            actions = {"enable": self._enable, "lift": self._lift, "elevate": self._elevate, "wave": self._wave, "snap": self._snap, "look": self._look,
                        "levelCamera": self._level, "nod": self._nod,
                        "gripper": self._gripper, "move": lambda pose, duration=0.8: self._move(pose, duration)}
             try:

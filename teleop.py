@@ -37,6 +37,7 @@ class Teleop:
         self.tap = set()
         self.drag = None
         self.reset = False
+        self.elevate = False
         self.grip = None
 
     def cancel(self):
@@ -71,6 +72,7 @@ class Teleop:
         self.tap.update(set(keys) - self.keys)
         self.keys, self.drag = set(keys), drag
         self.reset |= message.get('reset') is True
+        self.elevate |= message.get('elevate') is True
         if grip is not None:
             self.grip = grip
         self.last_contact = time.monotonic()
@@ -78,12 +80,15 @@ class Teleop:
             self.last_input = self.last_contact
 
     def moving(self):
-        return bool(self.keys or self.tap or self.drag is not None or self.reset or self.grip is not None)
+        return bool(self.keys or self.tap or self.drag is not None or self.reset or self.elevate or self.grip is not None)
 
-    async def read(self, target=None, wake=False):
+    async def read(self, target=None, wake=False, *, speed=1800, acc=60, margin=40):
         now = time.monotonic()
         check = now >= self.next_check or self.connected is not True
-        sample = await asyncio.to_thread(self.ctrl.robot.teleop_sample, self.ticket, target, wake=wake, check=check)
+        sample = await asyncio.to_thread(
+            self.ctrl.robot.teleop_sample, self.ticket, target,
+            wake=wake, check=check, speed=speed, acc=acc, margin=margin,
+        )
         if self.ticket.is_set():
             raise MotionCancelled()
         if not sample['connected'] and not sample.get('unplugged'):
@@ -148,10 +153,21 @@ class Teleop:
                 await self.read(wake=True)
                 if self.powered:
                     self.motion = Motion(self.sample['ticks'], self.sample['limits'])
-                    self.motion.reset(lift=True)
+                    if self.elevate:
+                        self.motion.elevate(lift=True)
+                        self.elevate = False
+                    else:
+                        self.motion.reset(lift=True)
         if self.sim_parked and self.moving():
-            self.motion.reset(lift=True)
+            if self.elevate:
+                self.motion.elevate(lift=True)
+                self.elevate = False
+            else:
+                self.motion.reset(lift=True)
             self.sim_parked = False
+        if self.elevate:
+            self.motion.elevate(lift=self.motion.ticks[1] < 1400)
+            self.elevate = False
         if self.reset:
             if not self.motion.path:
                 self.motion.reset(lift=self.motion.ticks[1] < 1400 and not self.connected)
@@ -160,11 +176,17 @@ class Teleop:
         if self.grip is not None:
             self.motion.grip = self.motion.low[5] + self.grip * (self.motion.high[5] - self.motion.low[5])
             self.grip = None
+        ramping = bool(self.motion.path)
         self.motion.step(self.keys | self.tap, self.drag)
         self.tap.clear()
         if self.powered:
-            await self.read(self.motion.target)
-        await self.publish(('lifting' if self.motion.path else 'live') if self.powered else 'sim')
+            await self.read(
+                self.motion.target,
+                speed=650 if ramping else 1800,
+                acc=18 if ramping else 60,
+                margin=8 if ramping else 40,
+            )
+        await self.publish(('lifting' if (ramping or self.motion.path) else 'live') if self.powered else 'sim')
 
     async def stream(self):
         deadline = time.monotonic()

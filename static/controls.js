@@ -44,14 +44,18 @@ function connect() {
     scene.pose(state);
     const labels = {
       live:`Live · ${(state.write_ms ?? 0).toFixed(1)} ms · ${state.voltage?.toFixed(1)} V`,
-      parked:'Parked · Press WASD or drag arm', support:'Torque off · Support arm at rest',
-      sim:'Sim only · Arm unplugged', lifting:'Moving to ready', parking:'Parking',
+      parked:'Parked · Press U to elevate, or WASD / drag', support:'Torque off · Support arm at rest',
+      sim:'Sim only · Arm unplugged', lifting:'Elevating smoothly', parking:'Parking',
     };
     show(state.phase, labels[state.phase]);
   };
   socket.onclose = () => {
     release();
-    if (leaving || state?.phase === 'fault') return;
+    if (leaving) return;
+    if (state?.phase === 'fault') {
+      show('fault', 'Stopped · Press P to reset and reconnect');
+      return;
+    }
     show('offline', 'Arm unavailable · Reconnecting');
     state = null;
     reconnect = setTimeout(connect,2000);
@@ -60,18 +64,30 @@ function connect() {
 
 function key(event) {
   const {code} = event;
-  if (!motionKeys.has(code) && !['KeyR','KeyP','Escape','Space'].includes(code)) return;
+  if (!motionKeys.has(code) && !['KeyU','KeyR','KeyP','Escape','Space'].includes(code)) return;
   const pressed = event.type === 'keydown';
   if (pressed && (event.metaKey || event.ctrlKey || event.altKey || document.hidden)) return;
   event.preventDefault();
-  if (event.repeat || !state) return;
+  if (event.repeat) return;
+  if (pressed && state?.phase === 'fault' && ['KeyP','Escape'].includes(code)) {
+    fetch('/api/stop', {method:'POST'}).finally(() => {
+      state = null;
+      clearTimeout(reconnect);
+      connect();
+    });
+    return;
+  }
+  if (!state) return;
   if (motionKeys.has(code)) {
     if (pressed) keys.add(code);
     else keys.delete(code);
     if (code === 'KeyZ' || code === 'KeyX') grip = null;
     send();
   } else if (pressed) {
-    if (code === 'KeyR') {
+    if (code === 'KeyU') {
+      release();
+      send({elevate:true});
+    } else if (code === 'KeyR') {
       release();
       send({reset:true});
     } else if (code === 'Space') {

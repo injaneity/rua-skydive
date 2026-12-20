@@ -732,6 +732,15 @@ class LiveRobotApp:
             await self.broadcast_ui("cook_status", {"running": False})
             return result
 
+    async def handle_elevate(self, request: web.Request) -> web.Response:
+        epoch = self.epoch
+        if self.voice.socket is not None or epoch != self.epoch or self._busy() or self._blocked():
+            return web.json_response({"ok": False, "error": "Robot busy or inhibited"}, status=409)
+        self._ensure_run()
+        self.active_cook_task = asyncio.create_task(self._manual_cell("return await robot.elevate();", epoch, False))
+        self._close_when_idle(self.active_cook_task)
+        return await self._wait_for_task(self.active_cook_task)
+
     async def handle_stop(self, request: web.Request, reason="api_stop", transcript="") -> web.Response:
         session = request.headers.get("X-Live-Session")
         if session and self.active_session_id and session != self.active_session_id:
@@ -814,7 +823,7 @@ async def local_only(request, handler):
     hosts = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
     if request.host not in hosts or request.headers.get("Origin", f"http://{request.host}") != f"http://{request.host}":
         raise web.HTTPForbidden()
-    if request.method == "POST" and request.path != "/api/stop" and request.content_type != "application/json":
+    if request.method == "POST" and request.path not in ("/api/stop", "/api/elevate") and request.content_type != "application/json":
         raise web.HTTPUnsupportedMediaType()
     return await handler(request)
 
@@ -844,6 +853,7 @@ async def create_app() -> web.Application:
         app.router.add_get("/ws/media", ctrl.voice.listen)
     app.router.add_post("/api/cook", ctrl.handle_cook)
     app.router.add_post("/api/repl", ctrl.handle_repl)
+    app.router.add_post("/api/elevate", ctrl.handle_elevate)
     app.router.add_post("/api/stop", ctrl.handle_stop)
     app.router.add_get("/api/robot/state", ctrl.handle_robot_state)
     app.router.add_post("/internal/robot/{method}", ctrl.handle_internal_robot)

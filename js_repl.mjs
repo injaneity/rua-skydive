@@ -25,6 +25,7 @@ async function evaluate({ id, code, timeoutMs }) {
     state: () => call("state"),
     enable: () => call("enable"),
     lift: () => call("lift"),
+    elevate: () => call("elevate"),
     move: (pose, duration) => call("move", { pose, duration }),
     snap: (pose, { speed, acc, wait } = {}) => call("snap", { pose, speed, acc, wait }),
     gripper: (open_frac, duration) => call("gripper", { open_frac, duration }),
