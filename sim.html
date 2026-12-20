@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="dark">
-  <title>SO-101 · Sim + AR</title>
+  <title>SO-101 · 3D Sim</title>
   <link rel="icon" href="data:,">
   <style>
     :root {
@@ -25,7 +25,6 @@
     canvas,video { display:block; position:absolute; inset:0; width:100%; height:100%; object-fit:cover }
     #arm { cursor:grab; touch-action:none }
     #arm:active { cursor:grabbing }
-    #overlay { pointer-events:none }
     #camera { background:radial-gradient(ellipse at 45% 57%, #303034 0, var(--rex-tile) 68%) }
     #status,footer { position:absolute; display:flex; align-items:center; gap:9px; padding:9px 12px;
       border-radius:var(--rex-radius-pill); border:1px solid rgba(255,255,255,.12); pointer-events:none;
@@ -48,9 +47,8 @@
       <canvas id="arm" aria-label="Drag the arm or gold tool point. Drag the floor to orbit."></canvas>
       <div id="status" role="status">Connecting</div>
     </section>
-    <section id="camera" aria-label="Camera with augmented objects">
+    <section id="camera" aria-label="Live camera feed">
       <video muted autoplay playsinline disablepictureinpicture></video>
-      <canvas id="overlay" aria-hidden="true"></canvas>
     </section>
   </main>
   <footer aria-label="Key guide">

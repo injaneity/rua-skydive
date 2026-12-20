@@ -1,7 +1,6 @@
 import {createScene} from './scene.js';
 
 const canvas = document.querySelector('#arm');
-const overlay = document.querySelector('#overlay');
 const video = document.querySelector('video');
 const status = document.querySelector('#status');
 const motionKeys = new Set(['KeyW','KeyA','KeyS','KeyD','KeyQ','KeyE','KeyZ','KeyX',
@@ -99,6 +98,8 @@ function key(event) {
 
 const aperture = () => ((state.ticks?.[5] ?? 1850)-1401)/(2694-1401);
 const isWrist = device => /shunccm|1bcf[:\s-]+2281/i.test(device.label);
+const isLaptop = device => !isWrist(device) && /facetime|built-in|macbook/i.test(device.label) && !/desk view/i.test(device.label);
+const cameraRank = device => isLaptop(device) ? 3 : (!isWrist(device) && !/desk view/i.test(device.label)) ? 2 : !isWrist(device) ? 1 : 0;
 const cameras = async () => (await navigator.mediaDevices.enumerateDevices()).filter(device => device.kind === 'videoinput');
 const stopCamera = () => video.srcObject?.getTracks().forEach(track => track.stop());
 
@@ -116,7 +117,7 @@ async function camera(cycle = false) {
       try { devices = await cameras(); }
       finally { probe.getTracks().forEach(track => track.stop()); }
     }
-    devices.sort((first,second) => Number(isWrist(second)) - Number(isWrist(first)));
+    devices.sort((first,second) => cameraRank(second) - cameraRank(first));
     if (cycle && current) {
       const index = devices.findIndex(device => device.deviceId === current.getSettings().deviceId);
       devices.push(...devices.splice(0,index+1));
@@ -133,16 +134,13 @@ async function camera(cycle = false) {
       track.onended = () => {
         if (video.srcObject !== next) return;
         video.srcObject = null;
-        scene.viewpoint(false);
         camera();
       };
       video.srcObject = next;
-      scene.viewpoint(isWrist(track));
       await video.play();
       return;
     }
   } catch {
-    if (!current) scene.viewpoint(false);
   } finally {
     cameraBusy = false;
   }
@@ -205,7 +203,7 @@ function bind() {
 }
 
 try {
-  scene = await createScene(canvas,overlay,video);
+  scene = await createScene(canvas);
   bind();
   connect();
   camera();
