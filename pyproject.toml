@@ -10,3 +10,7 @@ dependencies = [
     "pyserial>=3.5",
     "websockets>=13.0",
 ]
+
+[project.optional-dependencies]
+sim = ["mujoco-core==4.2.0"]
+test = ["pytest>=8", "playwright>=1.48"]

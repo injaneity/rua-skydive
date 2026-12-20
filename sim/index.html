@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>SO-101 · Simulator</title>
+  <link rel="stylesheet" href="/sim/assets/sim.css">
+  <script type="importmap">{"imports":{"three":"/sim/assets/three.module.min.js"}}</script>
+</head>
+<body data-simulator>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="arm" viewBox="0 0 24 24"><path d="M3 21h11M6 21l1-4h3l1 4M8 17l5-7M10 17l5-6M13 7 8 4 5 7l6 3M5 7 3 9v3l3 1 2-2"/><circle cx="15" cy="9" r="3"/></symbol>
+    <symbol id="reset" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 3 8M3 4v7h7"/></symbol>
+    <symbol id="orbit" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/></symbol>
+    <symbol id="top" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18M12 3v18"/></symbol>
+    <symbol id="eye" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-3v10l-6-3"/></symbol>
+    <symbol id="lift" viewBox="0 0 24 24"><path d="M12 17V3m-6 6 6-6 6 6M4 21h16"/></symbol>
+    <symbol id="wave" viewBox="0 0 24 24"><path d="M7 11 5 7a1.5 1.5 0 0 1 2.7-1.3L11 12 7.6 4.8a1.5 1.5 0 0 1 2.7-1.3l3.7 7.3-2.6-5.7A1.5 1.5 0 0 1 14 3.8L18 12l.4-3.2c.3-2 3.1-1.9 3 .2l-.7 6a8 8 0 0 1-14.9 3L2.7 12c-.9-1.8 1.5-3 2.5-1.5l2.9 4.2M18 2q2 0 3 2M2 18q.5 2 3 3"/></symbol>
+    <symbol id="left" viewBox="0 0 24 24"><path d="M4 11h10q6 0 6 6v2M10 5l-6 6 6 6"/></symbol>
+    <symbol id="open" viewBox="0 0 24 24"><path d="M10 12H2l4-4m-4 4 4 4M14 12h8l-4-4m4 4-4 4"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="M2 12h8l-4-4m4 4-4 4M22 12h-8l4-4m-4 4 4 4"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></symbol>
+    <symbol id="send" viewBox="0 0 24 24"><path d="M12 20V4M5 11l7-7 7 7"/></symbol>
+    <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></symbol>
+    <symbol id="frame" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M12 2v5m0 10v5M2 12h5m10 0h5"/></symbol>
+  </svg>
+  <header>
+    <div class="brand"><svg><use href="#arm"/></svg>SO-101<span>Simulator</span></div>
+    <div class="tools">
+      <span id="connection"><i></i><span>Loading model</span></span>
+      <button id="resetBtn" disabled title="Reset the virtual arm and blocks"><svg><use href="#reset"/></svg><span>Reset scene</span></button>
+      <button id="parkBtn" disabled><b></b>Stop &amp; park</button>
+    </div>
+  </header>
+  <main>
+    <section class="stage" aria-label="3D simulation">
+      <canvas id="scene" aria-label="Virtual SO-101 on a table with three blocks"></canvas>
+      <nav aria-label="Camera view">
+        <button data-view="orbit" aria-pressed="true"><svg><use href="#orbit"/></svg>Orbit</button>
+        <button data-view="top" aria-pressed="false"><svg><use href="#top"/></svg>Top</button>
+        <button data-view="wrist" aria-pressed="false"><svg><use href="#eye"/></svg>Wrist</button>
+      </nav>
+      <button id="centerBtn" class="square" aria-label="Recenter orbit" title="Recenter orbit"><svg><use href="#frame"/></svg></button>
+      <div id="load" role="status">Preparing the MuJoCo scene…</div>
+      <section id="editor" class="hidden" aria-label="Sequence editor">
+        <div class="editor-head">
+          <strong>Edit sequence</strong>
+          <span id="count"></span>
+          <button id="updateBtn" type="button" title="Run only the steps with changed values" hidden>Run edits</button>
+          <button id="done" type="button">Done</button>
+        </div>
+        <div id="steps"></div>
+        <div class="editor-foot">
+          <select id="add" aria-label="Add preset"><option value="">+ Add preset</option></select>
+          <button id="discard" type="button">Undo edits</button>
+          <span id="editorError" role="alert"></span>
+        </div>
+      </section>
+      <span id="hint">Drag to orbit &nbsp;·&nbsp; Scroll to zoom</span>
+      <div class="position"><span>Tool</span> <b>X</b> <output>—</output> <b>Y</b> <output>—</output> <b>Z</b> <output>—</output> mm</div>
+    </section>
+    <aside>
+      <section class="preview">
+        <h2>Wrist camera<span class="tag">Virtual</span></h2>
+        <button id="switchCamBtn" title="Toggle wrist view" aria-label="Toggle wrist view">
+          <canvas width="576" height="432" id="wrist"></canvas><svg><use href="#expand"/></svg>
+        </button>
+      </section>
+      <section class="moves">
+        <h2>Quick actions<button id="graspBtn" title="Run the calibrated green cube pickup from its reset position" disabled><svg><use href="#orbit"/></svg>Grasp test</button></h2>
+        <div class="actions">
+          <button data-action="lift" disabled><svg><use href="#lift"/></svg>Lift</button>
+          <button data-action="wave" disabled><svg><use href="#wave"/></svg>Wave</button>
+          <button data-action="left" disabled><svg><use href="#left"/></svg>Look left</button>
+          <button data-action="right" disabled><svg class="flip"><use href="#left"/></svg>Look right</button>
+          <button data-action="open" disabled><svg><use href="#open"/></svg>Open jaw</button>
+          <button data-action="close" disabled><svg><use href="#close"/></svg>Close jaw</button>
+        </div>
+      </section>
+      <section class="readings">
+        <h2>Joints<span class="unit">Servo ticks</span></h2>
+        <div id="joints"></div>
+      </section>
+    </aside>
+    <section class="command">
+      <div class="line">
+        <span class="status"><i id="statusDot"></i><span id="statusText">Ready</span></span>
+        <span id="caption" role="status">Try “Look left 30 degrees, then wave twice.”</span>
+        <span id="timing" title="Time from server receipt to validated sequence, excluding motion and speech recognition"></span>
+      </div>
+      <div id="sequenceBar">
+        <button id="editBtn" disabled title="Add, reorder or edit the preset steps">Edit sequence</button>
+        <div id="chips" aria-label="Current sequence"></div>
+        <button id="runBtn" disabled title="Run the presets directly, without a GPT request"><span aria-hidden="true">▶</span> Run</button>
+      </div>
+      <form id="prompt">
+        <label class="input">
+          <input id="request" placeholder="Type a command for GPT…" autocomplete="off" maxlength="1024" aria-label="Robot command" disabled>
+          <button id="sendBtn" type="submit" aria-label="Send command" disabled><svg><use href="#send"/></svg></button>
+        </label>
+        <button type="button" id="muteBtn" class="hidden">Mute</button>
+        <button type="button" id="talkBtn" disabled>Start talking</button>
+      </form>
+    </section>
+  </main>
+  <video id="camVideo" autoplay playsinline muted hidden></video>
+  <audio id="remoteAudio" autoplay></audio>
+  <script src="/live.js" type="module"></script>
+</body>
+</html>

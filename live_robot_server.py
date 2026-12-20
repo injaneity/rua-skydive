@@ -15,7 +15,6 @@ import aiohttp
 from aiohttp import web
 import websockets
 
-from moonshine_voice_input import VoiceInput
 from robot_controller import SO101Controller, MotionCancelled, RIGHT_SIGN, UP_SIGN, LEVEL_ROLL
 from run_log import RunLog, WRITERS, local_images
 
@@ -299,6 +298,7 @@ class LiveRobotApp:
         self.repl = NodeJSRepl(f"http://127.0.0.1:{PORT}/internal/robot")
         self.responses = ResponsesWSClient(self.api_key)
         self.ui_clients: set[web.WebSocketResponse] = set()
+        from moonshine_voice_input import VoiceInput
         self.voice = VoiceInput(self)
         self.run = RunLog()
         self._positions = None
@@ -825,4 +825,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    if "--sim" in sys.argv[1:]:
+        from sim.server import main as run_simulator
+        run_simulator()
+    elif len(sys.argv) > 1:
+        raise SystemExit("Use --sim [--offline] [--port PORT] for MuJoCo, or no arguments for hardware.")
+    else:
+        main()

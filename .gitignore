@@ -5,3 +5,7 @@ __pycache__/
 *.log
 .DS_Store
 runs/
+node_modules/
+.sim-assets/
+.pytest_cache/
+.test-output/
