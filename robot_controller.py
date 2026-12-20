@@ -181,7 +181,9 @@ class SO101Controller:
     def _read_any_torque(self) -> bool:
         for sid in SERVO_IDS:
             raw = self._read_mem(sid, ADDR_TORQUE_ENABLE, 1)
-            if raw and raw[0]:
+            if raw is None:
+                raise RuntimeError(f"Cannot verify torque on servo {sid}")
+            if raw[0]:
                 return True
         return False
 
@@ -246,6 +248,7 @@ class SO101Controller:
 
     def enable_torque(self) -> dict[str, Any]:
         with self._lock:
+            self._check_cancel()
             self._ensure_open()
             self._check_voltage()
             if not self.torque_enabled:
@@ -254,8 +257,10 @@ class SO101Controller:
                 if not self.is_lifted:
                     self.start_pos = dict(pos)
                 for sid in SERVO_IDS:
+                    self._check_cancel()
                     self._write_pos_ex(sid, pos[sid], speed=450, acc=20)
                 time.sleep(0.03)
+                self._check_cancel()
                 for sid in SERVO_IDS:
                     self._write_mem(sid, ADDR_TORQUE_ENABLE, bytes([1]))
                 self.torque_enabled = True
@@ -284,6 +289,8 @@ class SO101Controller:
             target = {sid: target_partial.get(sid, cur[sid]) for sid in SERVO_IDS}
 
             for sid in SERVO_IDS:
+                if not allow_during_cancel:
+                    self._check_cancel()
                 self._write_mem(sid, ADDR_ACCELERATION, bytes([25]))
                 self._write_mem(sid, ADDR_GOAL_TIME, pack_u16(0))
                 self._write_mem(sid, ADDR_GOAL_SPEED, pack_u16(900))
@@ -296,6 +303,8 @@ class SO101Controller:
                     self._check_cancel()
                 alpha = 0.5 * (1.0 - math.cos(math.pi * i / steps))
                 for sid in target_partial:
+                    if not allow_during_cancel:
+                        self._check_cancel()
                     val = int(round(cur[sid] + (target[sid] - cur[sid]) * alpha))
                     self._write_mem(sid, ADDR_GOAL_POSITION, pack_u16(val))
                 if check_voltage and i % 12 == 0:
@@ -317,7 +326,9 @@ class SO101Controller:
             if not self.torque_enabled:
                 self.enable_torque()
             resolved = self._resolve_pose(pose, margin=50)
+            self._check_voltage()
             for sid, val in resolved.items():
+                self._check_cancel()
                 self._write_pos_ex(sid, val, speed=min(3400, max(50, int(speed))), acc=min(254, max(1, int(acc))))
             if wait > 0:
                 if self.cancel_event.wait(min(3.0, float(wait))):
@@ -389,13 +400,9 @@ class SO101Controller:
                 for sid in SERVO_IDS:
                     self._write_mem(sid, ADDR_TORQUE_ENABLE, bytes([0]))
                 self.is_lifted = False
+            self.torque_enabled = self._read_any_torque()
             return self.state()
 
     def stop_and_park(self) -> dict[str, Any]:
         self.cancel_event.set()
-        try:
-            with self._lock:
-                res = self.park(force=True)
-        finally:
-            self.cancel_event.clear()
-        return res
+        return self.park(force=True)

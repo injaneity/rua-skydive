@@ -429,13 +429,14 @@
         }
 
         dc = pc.createDataChannel("oai-events");
+        let liveSessionId;
         dc.onmessage = (e) => {
           try {
             const evt = JSON.parse(e.data);
-            if (evt.type && !evt.type.includes("audio.delta")) {
+            if (liveSessionId && evt.type && !evt.type.includes("audio.delta")) {
               fetch("/api/client-event", {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: { "Content-Type": "application/json", "X-Live-Session": liveSessionId },
                 body: JSON.stringify(evt),
               }).catch(() => {});
             }
@@ -464,6 +465,7 @@
         const data = await res.json();
         if (!res.ok || !data.sdp) throw new Error(JSON.stringify(data.error || data));
 
+        liveSessionId = data.session_id;
         await pc.setRemoteDescription({ type: "answer", sdp: data.sdp });
         isLive = true;
         talkBtn.textContent = "End";
@@ -516,10 +518,15 @@
 
     parkBtn.onclick = async () => {
       showCaption("Parking arm...", true);
-      await fetch("/api/stop", { method: "POST" });
-      isActing = false;
-      updateStatus();
-      showCaption("Parked safely");
+      try {
+        const response = await fetch("/api/stop", { method: "POST" });
+        if (!response.ok || !(await response.json()).ok) throw new Error();
+        isActing = false;
+        updateStatus();
+        showCaption("Parked safely");
+      } catch {
+        showCaption("Park not confirmed. Check the arm.");
+      }
     };
 
     switchCamBtn.onclick = async () => {

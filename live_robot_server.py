@@ -102,14 +102,10 @@ RUN_JS_TOOL = {
 
 
 def load_api_key() -> str:
-    if SECRET_KEY_FILE and SECRET_KEY_FILE.exists():
-        k = SECRET_KEY_FILE.read_text().strip()
-        if k:
-            return k
-    k = os.environ.get("OPENAI_API_KEY", "").strip()
-    if not k:
+    key = SECRET_KEY_FILE.read_text().strip() if SECRET_KEY_FILE else os.environ.get("OPENAI_API_KEY", "").strip()
+    if not key:
         raise RuntimeError("No OpenAI API key found.")
-    return k
+    return key
 
 
 class NodeJSRepl:
@@ -449,11 +445,14 @@ class LiveRobotApp:
         return task
 
     def _input_delta(self, delta: str, end_ms: int) -> None:
+        if self._stopped and not self._blocked() and end_ms - self.last_end > 750:
+            self._words = ""
+            self._stopped = False
         self._words = (self._words + delta)[-2048:]
         if not delta.strip():
             return
         self.last_end = end_ms
-        if not self._stopped and STOP_WORD.search(self._words):
+        if not self._stopped and (STOP_WORD.search(self._words) or STOP_WORD.search(delta)):
             self._stopped = True
             self._request_park()
         elif self._busy() or self._motion_lock.locked():
@@ -503,12 +502,17 @@ class LiveRobotApp:
                 self._seen_event_ids.pop(next(iter(self._seen_event_ids)))
 
         if speech:
+            epoch = self.epoch
             self._input_delta(delta, end_ms)
+            self._delta_buf["user"] = (self._delta_buf["user"] + delta)[-2048:]
+            if epoch != self.epoch:
+                await self.broadcast_ui("cook_status", {"running": False, "summary": "Parking..." if self._stopped else "Interrupted."})
+            return
         if etype == "session.delegation.created":
             await self._delegate(evt)
             return
 
-        print(f"[{source}] {etype}: {json.dumps(evt)[:260]}", flush=True)
+        print(f"[{source}] {etype}", flush=True)
 
         role = "user" if ("input" in etype or evt.get("role") == "user") else "assistant"
 
@@ -767,51 +771,70 @@ class LiveRobotApp:
 
     async def handle_client_event(self, request: web.Request) -> web.Response:
         evt = await request.json()
-        if isinstance(evt, dict):
+        if self.active_session_id and request.headers.get("X-Live-Session") == self.active_session_id and isinstance(evt, dict):
             await self._handle_live_event(evt, source="datachannel")
         return web.json_response({"ok": True})
 
     async def handle_cook(self, request: web.Request) -> web.Response:
         body = await request.json()
-        prompt = body.get("prompt") or "Start cooking! Lift the arm up, scan around curiously with your wrist camera to see what's around you, do an expressive playful move, and narrate what you see!"
+        prompt = (body.get("prompt") or "").strip()
+        if not prompt:
+            return web.json_response({"ok": False, "error": "A request is required"}, status=400)
+        if not body.get("read_only") and STOP_WORD.fullmatch(prompt.lower().strip(".! ").removesuffix(" now")):
+            return await self.handle_stop(request)
+        if self._busy() or self._blocked():
+            return web.json_response({"ok": False, "error": "Robot busy or inhibited"}, status=409)
+        task = self._start_cook(prompt, read_only=bool(body.get("read_only")))
         if body.get("wait"):
-            res = await self.run_code_mode(prompt)
-            return web.json_response({"ok": True, **res})
-        self.active_cook_task = asyncio.create_task(self.run_code_mode(prompt))
+            return await self._wait_for_task(task)
         return web.json_response({"ok": True, "started": True})
+
+    async def _wait_for_task(self, task: asyncio.Task) -> web.Response:
+        try:
+            result = await task
+        except (asyncio.CancelledError, MotionCancelled):
+            result = {"ok": False, "summary": "Interrupted."}
+        return web.json_response(result)
 
     async def handle_repl(self, request: web.Request) -> web.Response:
         body = await request.json()
-        code = body.get("code", "")
-        self.robot.cancel_event.clear()
-        await self.broadcast_ui("repl_start", {"explanation": "Manual JS REPL", "code": code, "source": "user"})
-        res = await self.repl.eval(code)
-        await self.broadcast_ui("repl_result", {"explanation": "Manual JS REPL", "code": code, "result": res, "source": "user"})
-        state = await asyncio.to_thread(self.robot.state)
-        await self.broadcast_ui("robot_state", state)
-        return web.json_response(res)
+        if self._busy() or self._blocked():
+            return web.json_response({"ok": False, "error": "Robot busy or inhibited"}, status=409)
+        self.active_cook_task = asyncio.create_task(self._manual_cell(body.get("code", ""), self.epoch))
+        return await self._wait_for_task(self.active_cook_task)
+
+    async def _manual_cell(self, code: str, epoch: int) -> dict[str, Any]:
+        async with self.cook_lock:
+            await self._arm_cell(epoch)
+            cell = {"explanation": "Manual JS REPL", "code": code, "source": "user"}
+            await self.broadcast_ui("repl_start", cell)
+            self._check_epoch(epoch)
+            self._cell_state = None
+            result = await self.repl.eval(code)
+            self._check_epoch(epoch)
+            await self.broadcast_ui("repl_result", {**cell, "result": result})
+            if self._cell_state is not None:
+                await self.broadcast_ui("robot_state", self._cell_state)
+            await self.broadcast_ui("cook_status", {"running": False})
+            return result
 
     async def handle_stop(self, request: web.Request) -> web.Response:
-        await self.broadcast_ui("log", {"level": "warn", "text": "STOP requested — cancelling motion and safely parking SO-101..."})
-        self.robot.cancel_event.set()
-        if self.active_cook_task and not self.active_cook_task.done():
-            self.active_cook_task.cancel()
-        await self.repl.restart()
-        state = await asyncio.to_thread(self.robot.stop_and_park)
-        await self.broadcast_ui("robot_state", state)
-        await self.broadcast_ui("log", {"level": "info", "text": "Robot safely parked and torque disabled."})
-        return web.json_response({"ok": True, "state": state})
+        result = await asyncio.shield(self._request_park())
+        return web.json_response(result, status=200 if result["ok"] else 503)
 
     async def handle_robot_state(self, request: web.Request) -> web.Response:
         state = await asyncio.to_thread(self.robot.state)
         return web.json_response(state)
 
     async def handle_internal_robot(self, request: web.Request) -> web.Response:
-        method = request.match_info["method"]
-        try:
-            args = await request.json()
-        except Exception:
-            args = {}
+        cell_id = request.headers.get("X-Robot-Cell")
+        args = await request.json()
+        async with self._motion_lock:
+            if not cell_id or cell_id != self.repl.active_id or self._blocked() or self.robot.cancel_event.is_set():
+                return web.json_response({"error": "Expired or cancelled robot cell"}, status=409)
+            return await self._robot_method(request.match_info["method"], args)
+
+    async def _robot_method(self, method: str, args: dict[str, Any]) -> web.Response:
         try:
             if method == "state":
                 res = await asyncio.to_thread(self.robot.state)
@@ -863,6 +886,8 @@ class LiveRobotApp:
                 res = {"said": text, "sent_to_live": sent}
             else:
                 return web.json_response({"error": f"Unknown robot method: {method}"}, status=400)
+            if "connected" in res:
+                self._cell_state = res
             return web.json_response({"result": res})
         except MotionCancelled as e:
             return web.json_response({"error": str(e)}, status=499)
@@ -892,11 +917,16 @@ async def create_app() -> web.Application:
 
     async def on_shutdown(app_: web.Application) -> None:
         print("\nShutting down cleanly — parking SO-101...", flush=True)
-        if not warm_task.done():
-            warm_task.cancel()
-        await ctrl.responses.close()
-        await ctrl.repl.close()
+        ctrl._closing = True
+        park = ctrl._request_park()
+        warm_task.cancel()
+        if ctrl.sideband_task:
+            ctrl.sideband_task.cancel()
+        await asyncio.gather(park, warm_task, *(task for task in (ctrl.sideband_task, ctrl.active_cook_task) if task),
+                             return_exceptions=True)
         await asyncio.to_thread(ctrl.robot.close)
+        await asyncio.gather(ctrl.responses.close(), ctrl.repl.close(),
+                             *(client.close() for client in tuple(ctrl.ui_clients)), return_exceptions=True)
 
     app.on_shutdown.append(on_shutdown)
     return app
