@@ -39,6 +39,7 @@ class Teleop:
         self.drag = None
         self.reset = False
         self.elevate = False
+        self.tap = False
         self.grip = None
         self.joint = None
 
@@ -94,16 +95,21 @@ class Teleop:
             self.joint = joint
         now = time.monotonic()
         if (set(keys) != self.keys or drag != self.drag or joint is not None or grip is not None
-                or message.get('reset') is True or message.get('elevate') is True):
+                or message.get('reset') is True or message.get('elevate') is True
+                or message.get('tap') is True):
             self.input_event.set()
         for added in set(keys) - self.keys:
             self.tap_until[added] = now + (0.22 if message.get('coarse') is True else 0.075)
         self.keys, self.drag = set(keys), drag
         self.reset |= message.get('reset') is True
         self.elevate |= message.get('elevate') is True
+        if message.get('tap') is True and self.can_target():
+            self.tap = True
+            self.tap_until.clear()
+            self.grip = self.motion.grip = None
         if grip is not None:
             self.grip = grip
-        if keys or drag is not None or self.grip is not None or self.reset or self.elevate:
+        if keys or drag is not None or self.grip is not None or self.reset or self.elevate or self.tap:
             self.joint = None
         self.last_contact = now
         if self.moving():
@@ -118,7 +124,7 @@ class Teleop:
 
     def moving(self):
         return bool(self.active_keys() or self.drag is not None or self.reset or self.elevate
-                    or self.grip is not None or self.joint is not None)
+                    or self.tap or self.grip is not None or self.joint is not None)
 
     async def read(self, target=None, wake=False, *, speed=1800, acc=60, margin=40):
         now = time.monotonic()
@@ -220,6 +226,10 @@ class Teleop:
         if self.grip is not None:
             self.motion.grip = self.motion.low[5] + self.grip * (self.motion.high[5] - self.motion.low[5])
             self.grip = None
+        if self.tap:
+            if not self.motion.path and self.can_target():
+                self.motion.tap_key()
+            self.tap = False
         ramping = bool(self.motion.path)
         headroom = (self.sample.get('min_voltage') or 0) >= FAST_VOLTAGE
         before = self.motion.ticks.copy()

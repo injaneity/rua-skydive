@@ -6,7 +6,8 @@ from robot_controller import LEVEL_ROLL, SERVO_IDS
 
 
 HZ = 60
-FLOOR = 42.0
+FLOOR = 12.0
+JOINT_FLOOR = 45.0
 RAD_PER_TICK = math.tau / 4096
 READY = (2047, 1820, 2060, 2000, LEVEL_ROLL, 1850)
 ELEVATED = (2047, 1780, 1940, 1920, LEVEL_ROLL, 1850)
@@ -94,9 +95,11 @@ class Motion:
             count = max(30 if lift else 24, math.ceil((1.25 if lift else 1.6) * np.max(np.abs(distance) / slew)))
             for step in range(1, count + 1):
                 sample = start + distance * (0.5 - 0.5 * math.cos(math.pi * step / count))
-                if not lift and chain(np.rint(sample))[0][2] < FLOOR:
-                    self.path.clear()
-                    return False
+                if not lift:
+                    tcp_s, frames_s = chain(np.rint(sample))
+                    if tcp_s[2] < FLOOR or frames_s[2:, 2, 3].min() < JOINT_FLOOR:
+                        self.path.clear()
+                        return False
                 self.path.append(sample)
             start = np.array(end, dtype=float)
         self.path.reverse()
@@ -107,6 +110,43 @@ class Motion:
 
     def elevate(self, lift=False):
         return self._plan([LIFT, ELEVATED] if lift else [ELEVATED], lift=lift)
+
+    def tap_key(self, depth_mm=22.0):
+        start = self.ticks.copy()
+        start_tcp, _ = chain(np.rint(start))
+        drop = min(float(depth_mm), max(0.0, start_tcp[2] - FLOOR))
+        if drop < 2.0:
+            return False
+        target_z = start_tcp[2] - drop
+        cur = start.copy()
+        for _ in range(10):
+            cur_tcp, _ = chain(np.rint(cur))
+            rem = target_z - cur_tcp[2]
+            if rem >= -0.8:
+                break
+            delta = inverse_step(cur, [0.0, 0.0, rem], self.low, self.high, velocity=380)
+            delta = np.clip(delta, -SLEW[:4], SLEW[:4])
+            cand = cur.copy()
+            cand[:4] = np.clip(cur[:4] + delta, self.low[:4], self.high[:4])
+            cand_tcp, cand_frames = chain(np.rint(cand))
+            if cand_tcp[2] < FLOOR or cand_frames[2:, 2, 3].min() < JOINT_FLOOR:
+                break
+            cur = cand
+        bottom_tcp, _ = chain(np.rint(cur))
+        if start_tcp[2] - bottom_tcp[2] < 2.0:
+            return False
+        self.grip = None
+        self.path.clear()
+        down_steps, dwell_steps, up_steps = 8, 2, 8
+        diff = cur - start
+        for step in range(1, down_steps + 1):
+            self.path.append(start + diff * (0.5 - 0.5 * math.cos(math.pi * step / down_steps)))
+        for _ in range(dwell_steps):
+            self.path.append(cur.copy())
+        for step in range(1, up_steps + 1):
+            self.path.append(cur - diff * (0.5 - 0.5 * math.cos(math.pi * step / up_steps)))
+        self.path.reverse()
+        return True
 
     def jog(self, keys, drag, slew, fast):
         change = np.zeros(6)
@@ -137,12 +177,13 @@ class Motion:
             remaining = goal - self.ticks[index]
             change = np.zeros(6)
             change[index] = np.clip(remaining if abs(remaining) < 4 else remaining / 2, -slew[index], slew[index])
-        current_tcp, _ = chain(np.rint(self.ticks))
+        current_tcp, current_frames = chain(np.rint(self.ticks))
         for _ in range(6):
             candidate = np.clip(self.ticks + change, self.low, self.high)
             tcp, frames = chain(np.rint(candidate))
-            above = tcp[2] >= FLOOR and frames[2:, 2, 3].min() >= FLOOR
-            escaping = current_tcp[2] < FLOOR and tcp[2] > current_tcp[2] + 0.5
+            above = tcp[2] >= FLOOR and frames[2:, 2, 3].min() >= JOINT_FLOOR
+            escaping = ((current_tcp[2] < FLOOR or current_frames[2:, 2, 3].min() < JOINT_FLOOR)
+                        and tcp[2] > current_tcp[2] + 0.5)
             if above or escaping:
                 self.ticks = candidate
                 return

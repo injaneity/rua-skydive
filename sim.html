@@ -18,13 +18,18 @@
     * { box-sizing:border-box }
     body { margin:0; overflow:hidden; user-select:none; overscroll-behavior:none; display:flex; flex-direction:column;
       height:100dvh; padding:var(--edge); gap:var(--edge); font-variant-numeric:tabular-nums }
-    main { flex:1; min-height:0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--edge) }
-    .camera-only main { grid-template-columns:1fr }
-    .camera-only #simTile,.camera-only #tracks,.camera-only #metrics,.camera-only .view-control { display:none }
+    main { flex:1; min-height:0; display:grid; grid-template-columns:1.15fr 1fr; grid-template-rows:repeat(2,minmax(0,1fr)); gap:var(--edge) }
+    #simTile { grid-row:1 / -1 }
+    .camera-only main { grid-template-columns:2fr 1fr; grid-template-rows:1fr }
+    .camera-only #simTile,.camera-only .view-control { display:none }
     section { position:relative; min-height:0; overflow:hidden; border:1px solid var(--rex-border);
       border-radius:var(--rex-radius-tile); background:var(--rex-tile) }
     section:active { border-color:var(--rex-active) }
-    #camera { background:radial-gradient(ellipse at 50% 50%, #26272c 0, var(--rex-tile) 72%) }
+    #camera,#wristTile { background:radial-gradient(ellipse at 50% 50%, #26272c 0, var(--rex-tile) 72%) }
+    .cam-tag { position:absolute; top:10px; left:10px; z-index:2; padding:3px 8px; border-radius:6px;
+      font-size:10px; font-weight:500; letter-spacing:0.02em; color:var(--rex-ink); pointer-events:none;
+      background:var(--rex-glass-soft); border:1px solid rgba(255,255,255,.10);
+      backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px) }
     canvas,video { display:block; position:absolute; inset:0; width:100%; height:100%; object-fit:cover }
     #arm { cursor:grab; touch-action:none }
     #arm:active { cursor:grabbing }
@@ -33,12 +38,6 @@
     #metrics { gap:20px; color:var(--rex-muted) }
     b { color:var(--rex-ink); font-weight:550 }
     #metrics b { margin-left:4px }
-    .camera-only header,.camera-only footer { position:fixed; z-index:4; padding:8px 12px;
-      border-radius:var(--rex-radius-pill); border:1px solid rgba(255,255,255,.12); pointer-events:none;
-      background:var(--rex-glass-soft); backdrop-filter:blur(28px) saturate(180%); -webkit-backdrop-filter:blur(28px) saturate(180%);
-      box-shadow:0 4px 16px #0003 }
-    .camera-only header { top:26px; left:26px; max-width:calc(100% - 52px) }
-    .camera-only footer { bottom:24px; left:50%; transform:translateX(-50%); width:max-content; max-width:calc(100% - 48px) }
     #status::before { content:''; width:6px; height:6px; flex:none; border-radius:50%; background:var(--rex-accent); box-shadow:0 0 9px #e6c38460 }
     #status[data-phase=fault]::before { background:#f48b79 }
     footer { flex-wrap:wrap; justify-content:center; gap:6px 14px; font-size:11px; color:#c3c3cc }
@@ -64,14 +63,15 @@
     }
     @media (max-width:760px) {
       :root { --edge:7px }
-      main { grid-template-columns:1fr; grid-template-rows:repeat(2,minmax(0,1fr)) }
-      body.camera-only main { grid-template-rows:1fr }
+      main { grid-template-columns:1fr; grid-template-rows:repeat(3,minmax(0,1fr)) }
+      #simTile { grid-row:auto }
+      body.camera-only main { grid-template-columns:1fr; grid-template-rows:repeat(2,minmax(0,1fr)) }
       footer { gap:3px 8px; font-size:10px }
       label { font-size:11px }
     }
   </style>
 </head>
-<body>
+<body class="camera-only">
   <header>
     <div id="status" role="status">Connecting</div>
     <div id="metrics"><span id="hint"></span><span>Reach <b id="reach">—</b></span><span>Height <b id="height">—</b></span></div>
@@ -82,6 +82,11 @@
     </section>
     <section id="camera" aria-label="Laptop camera feed">
       <video id="laptopVideo" muted autoplay playsinline disablepictureinpicture></video>
+      <span class="cam-tag">Laptop cam</span>
+    </section>
+    <section id="wristTile" aria-label="Arm wrist camera feed">
+      <video id="wristVideo" muted autoplay playsinline disablepictureinpicture></video>
+      <span class="cam-tag">Wrist cam</span>
     </section>
   </main>
   <div id="tracks" role="group" aria-label="Joint targets"></div>
@@ -91,6 +96,7 @@
     <span><i class="jdot" style="background:#0ea5e9"></i><kbd>Q E</kbd> Elbow height</span>
     <span><i class="jdot" style="background:#7c3aed"></i><kbd>↑ ↓</kbd><kbd>← →</kbd> Wrist</span>
     <span><i class="jdot" style="background:#10b981"></i><kbd>Z X</kbd> Claw</span>
+    <span><kbd>T</kbd> Tap key</span>
     <span><kbd>Shift</kbd> Larger step</span>
     <span class="view-control"><kbd>Drag</kbd> Move tool</span>
     <span class="view-control"><kbd>Right-drag</kbd> Rotate view</span>

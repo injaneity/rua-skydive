@@ -1,7 +1,8 @@
 import {createScene} from './scene.js';
 
 const canvas = document.querySelector('#arm');
-const video = document.querySelector('#laptopVideo');
+const laptopVideo = document.querySelector('#laptopVideo');
+const wristVideo = document.querySelector('#wristVideo');
 const status = document.querySelector('#status');
 const motionKeys = new Set([
   'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'KeyZ', 'KeyX',
@@ -9,7 +10,7 @@ const motionKeys = new Set([
 ]);
 const keys = new Set();
 let scene, socket, state, gesture, drag, grip, reconnect, cameraBusy = false, leaving = false;
-let cameraOnly = false, stopping = false;
+let cameraOnly = true, stopping = false;
 
 const metrics = ['reach', 'height', 'hint'].map(id => document.getElementById(id));
 const tracks = ['Pan', 'Lift', 'Elbow', 'Pitch', 'Roll', 'Claw'].map((name, index) => {
@@ -18,7 +19,7 @@ const tracks = ['Pan', 'Lift', 'Elbow', 'Pitch', 'Roll', 'Claw'].map((name, inde
   label.innerHTML = `<span>${name}</span><b>—</b><input type="range" aria-label="${name}" disabled><small></small><small></small>`;
   const [, value, input, min, max] = label.children;
   input.addEventListener('input', () => {
-    if (cameraOnly || !state?.can_target) return;
+    if (!state?.can_target) return;
     release();
     send({joint: [index, input.valueAsNumber]});
   });
@@ -80,7 +81,7 @@ function renderStatus() {
     show('fault', 'Stopped · Press P to reset and reconnect');
     return;
   }
-  const modeTag = cameraOnly ? 'Camera view' : 'Follow-me view';
+  const modeTag = cameraOnly ? 'Dual-cam view' : '3D + Dual-cam';
   const clawPct = Math.round(aperture() * 100);
   const labels = {
     live: `${modeTag} · ${(state.write_ms ?? 0).toFixed(1)} ms · ${state.voltage?.toFixed(1)} V · Claw ${clawPct}%`,
@@ -170,7 +171,7 @@ async function recover() {
 
 function key(event) {
   const {code} = event;
-  if (!motionKeys.has(code) && !['KeyM', 'KeyU', 'KeyR', 'KeyP', 'Escape', 'Space'].includes(code)) return;
+  if (!motionKeys.has(code) && !['KeyM', 'KeyU', 'KeyR', 'KeyT', 'KeyP', 'Escape', 'Space'].includes(code)) return;
   const pressed = event.type === 'keydown';
   if (pressed && (event.metaKey || event.ctrlKey || event.altKey || document.hidden)) return;
   event.preventDefault();
@@ -196,6 +197,9 @@ function key(event) {
     } else if (code === 'KeyR') {
       release();
       send({reset: true});
+    } else if (code === 'KeyT') {
+      release();
+      send({tap: true});
     } else if (code === 'Space') {
       grip = (grip ?? aperture()) > 0.25 ? 0 : 1;
       send({grip});
@@ -209,12 +213,41 @@ const isWrist = device => /shunccm|1bcf[:\s-]+2281/i.test(device.label);
 const isLaptop = device => !isWrist(device) && /facetime|built-in|macbook/i.test(device.label) && !/desk view/i.test(device.label);
 const cameraRank = device => isLaptop(device) ? 3 : (!isWrist(device) && !/desk view/i.test(device.label)) ? 2 : !isWrist(device) ? 1 : 0;
 const cameras = async () => (await navigator.mediaDevices.enumerateDevices()).filter(device => device.kind === 'videoinput');
-const stopCamera = () => video?.srcObject?.getTracks().forEach(track => track.stop());
+const stopVideo = el => el?.srcObject?.getTracks().forEach(track => track.stop());
+const stopCameras = () => { stopVideo(laptopVideo); stopVideo(wristVideo); };
 
-async function connectCamera(cycle = false) {
+async function attachFeed(el, candidates, constraints, onReconnect) {
+  if (!el || leaving) return;
+  const current = el.srcObject?.getVideoTracks()[0];
+  for (const device of candidates) {
+    if (leaving) break;
+    if (current?.readyState === 'live' && device.deviceId === current.getSettings().deviceId) return;
+    let next;
+    try {
+      next = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {deviceId: {exact: device.deviceId}, ...constraints},
+      });
+    } catch {
+      continue;
+    }
+    if (leaving) { next.getTracks().forEach(track => track.stop()); return; }
+    stopVideo(el);
+    const track = next.getVideoTracks()[0];
+    track.onended = () => {
+      if (el.srcObject !== next) return;
+      el.srcObject = null;
+      onReconnect();
+    };
+    el.srcObject = next;
+    await el.play().catch(() => {});
+    return;
+  }
+}
+
+async function connectCameras(cycleLaptop = false) {
   if (!navigator.mediaDevices || cameraBusy || leaving) return;
   cameraBusy = true;
-  const current = video.srcObject?.getVideoTracks()[0];
   try {
     let devices = await cameras();
     if (!devices.some(device => device.label)) {
@@ -222,35 +255,25 @@ async function connectCamera(cycle = false) {
       try { devices = await cameras(); }
       finally { probe.getTracks().forEach(track => track.stop()); }
     }
-    devices.sort((a, b) => cameraRank(b) - cameraRank(a));
-    if (cycle && current) {
-      const idx = devices.findIndex(d => d.deviceId === current.getSettings().deviceId);
-      if (idx >= 0) devices.push(...devices.splice(0, idx + 1));
+    const laptopCandidates = devices.filter(d => !isWrist(d)).sort((a, b) => cameraRank(b) - cameraRank(a));
+    if (cycleLaptop && laptopVideo?.srcObject) {
+      const currentId = laptopVideo.srcObject.getVideoTracks()[0]?.getSettings().deviceId;
+      const idx = laptopCandidates.findIndex(d => d.deviceId === currentId);
+      if (idx >= 0) laptopCandidates.push(...laptopCandidates.splice(0, idx + 1));
     }
-    for (const device of devices) {
-      if (leaving) break;
-      if (current?.readyState === 'live' && device.deviceId === current.getSettings().deviceId) return;
-      let next;
-      try {
-        next = await navigator.mediaDevices.getUserMedia({
-          audio: false,
-          video: {deviceId: {exact: device.deviceId}, width: {ideal: 1280}, height: {ideal: 720}, frameRate: {ideal: 30, max: 30}},
-        });
-      } catch {
-        continue;
-      }
-      if (leaving) { next.getTracks().forEach(track => track.stop()); return; }
-      stopCamera();
-      const track = next.getVideoTracks()[0];
-      track.onended = () => {
-        if (video.srcObject !== next) return;
-        video.srcObject = null;
-        connectCamera();
-      };
-      video.srcObject = next;
-      await video.play().catch(() => {});
-      return;
-    }
+    const wristCandidates = devices.filter(isWrist);
+    await attachFeed(
+      laptopVideo,
+      laptopCandidates.length ? laptopCandidates : devices,
+      {width: {ideal: 1280}, height: {ideal: 720}, frameRate: {ideal: 30, max: 30}},
+      () => connectCameras(),
+    );
+    await attachFeed(
+      wristVideo,
+      wristCandidates,
+      {width: {ideal: 640}, height: {ideal: 480}, frameRate: {ideal: 15, max: 15}},
+      () => connectCameras(),
+    );
   } catch {
   } finally {
     cameraBusy = false;
@@ -291,8 +314,9 @@ function bind() {
     grip = Math.max(0, Math.min(1, (grip ?? aperture()) - Math.sign(event.deltaY) * 0.1));
     send({grip});
   }, {passive: false});
-  video.addEventListener('click', () => connectCamera(true));
-  navigator.mediaDevices?.addEventListener('devicechange', () => connectCamera());
+  laptopVideo?.addEventListener('click', () => connectCameras(true));
+  wristVideo?.addEventListener('click', () => connectCameras(false));
+  navigator.mediaDevices?.addEventListener('devicechange', () => connectCameras());
   setInterval(() => { if (!document.hidden) send(); }, 100);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
@@ -308,7 +332,7 @@ function bind() {
     clearTimeout(reconnect);
     park();
     socket?.close();
-    stopCamera();
+    stopCameras();
   });
   window.addEventListener('pageshow', event => {
     if (event.persisted) location.reload();
@@ -319,7 +343,7 @@ try {
   scene = await createScene(canvas);
   bind();
   connect();
-  connectCamera();
+  connectCameras();
 } catch (error) {
   show('fault', '3D unavailable · Check WebGL');
   console.error(error);
